@@ -43,7 +43,26 @@ def feature_to_metadata(feature):
     return metadata
 
 
-def open_dataset(builder_dir: str, n_episodes: int, verbose=True):
+def open_dataset(builder_dir: str, start_episode: int, end_episode: int, verbose=True):
+    """
+    Open an OXE dataset from GCS and load the train episodes in [start_episode, end_episode).
+
+        Args:
+            builder_dir: str
+                GCS path of the TFDS builder directory.
+            start_episode: int
+                index of the first episode to load (inclusive).
+            end_episode: int
+                index of the last episode to load (exclusive).
+            verbose: bool
+                whether to print the action feature and its metadata.
+
+        Returns:
+            dataset: tf.data.Dataset
+                dataset with the selected episodes.
+            action_metadata: dict
+                metadata of the action feature.
+    """
     builder = tfds.builder_from_directory(
         builder_dir=builder_dir
     )
@@ -63,7 +82,7 @@ def open_dataset(builder_dir: str, n_episodes: int, verbose=True):
         print(action_metadata)
 
     dataset = builder.as_dataset(
-        split=f"train[:{n_episodes}]"
+        split=f"train[{start_episode}:{end_episode}]"
     )
 
     print(
@@ -85,15 +104,37 @@ def _get_candidate_keys(dimension: str):
 #### save data slice as hdf5
 
 # transform into hdf5 format. Useful for uploading with an environment without tensorflow.
-def save_hdf5_dataset(path_data: str, data_name_lst: list, n_episodes: int, oxe_dataset_name: str):
+def save_hdf5_dataset(path_data: str, data_name_lst: list, start_episode: int, end_episode: int, oxe_dataset_name: str):
+    """
+    Download the episodes in [start_episode, end_episode) of each dataset and save them into one hdf5 file.
+
+        Args:
+            path_data: str
+                directory where the hdf5 file is written.
+            data_name_lst: list
+                names of the OXE datasets to download.
+            start_episode: int
+                index of the first episode to download (inclusive).
+            end_episode: int
+                index of the last episode to download (exclusive).
+            oxe_dataset_name: str
+                name of the output hdf5 file (without extension).
+
+        Returns:
+            None
+    """
+    if not 0 <= start_episode < end_episode:
+        raise ValueError(f"Expected 0 <= start_episode < end_episode, got start_episode={start_episode}, end_episode={end_episode}.")
+
     with h5py.File(f"{path_data}/{oxe_dataset_name}.h5", "w") as f:
         for data_name in data_name_lst:
             print("\n\n====================================================")
             print(f"Dataset: {data_name}")
-            dataset, action_metadata = open_dataset(builder_dir=f"gs://gresearch/robotics/{data_name}/0.1.0", n_episodes=n_episodes, verbose=False)
+            dataset, action_metadata = open_dataset(builder_dir=f"gs://gresearch/robotics/{data_name}/0.1.0",
+                                                    start_episode=start_episode, end_episode=end_episode, verbose=False)
             dataset_grp = f.create_group(f"{data_name}")
 
-            for i, episode in enumerate(dataset.take(n_episodes)):
+            for i, episode in enumerate(dataset, start=start_episode):
                 print(f"Episode: {i}")
                 grp_episode = dataset_grp.create_group(f"episode_{i}")
                 steps = list(episode["steps"])
@@ -152,10 +193,12 @@ if __name__ == "__main__":
 
     settings = get_settings(settings=str(Path(__file__).resolve().parent.parent / f"{args.settings}"))    
     data_name_lst = settings["data_name_lst"] # characteristics: Franka, Single Arm, EEF Position.
-    n_episodes = settings["n_episodes"]
+    start_episode = settings["start_episode"]  # inclusive
+    end_episode = settings["end_episode"]      # exclusive
     oxe_dataset_name = settings["oxe_dataset_name"]
 
     save_hdf5_dataset(path_data=str(Path(__file__).resolve().parent.parent / "data"), 
                     data_name_lst=data_name_lst,
-                    n_episodes=n_episodes,
+                    start_episode=start_episode,
+                    end_episode=end_episode,
                     oxe_dataset_name=oxe_dataset_name)
