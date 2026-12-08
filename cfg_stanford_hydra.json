@@ -4,7 +4,7 @@
     ],
     "path_data": "./data",
 
-    "oxe_dataset_name": "stanford_hydra_taco_play_150-episodes",
+    "oxe_dataset_name": ["stanford_hydra_taco_play_0-149-episodes", "stanford_hydra_taco_play_150-499-episodes"],
     "data_name_sim": "sim_demos.hdf5",
 
     "keys_to_keep": {
@@ -55,5 +55,5 @@
     "class_weights": false,
     "overfit_samples": 0,
     "save_checkpoint": false,
-    "model_filename": "stanford_hydra-150_episodes-dinov2_vits14-full_ft-tokens-queries256x2-crop0.9-cosine_lr1e-4-enclr2e-5-bs64"
+    "model_filename": "stanford_hydra-500_episodes-dinov2_vits14-full_ft-tokens-queries256x2-crop0.9-cosine_lr1e-4-enclr2e-5-bs64"
 }

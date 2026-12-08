@@ -5,11 +5,14 @@ from torch.utils.data import Dataset, DataLoader, Subset
 from preprocessing.utils import get_settings
 
 import json
+import re
 from pathlib import Path
 import numpy as np
 
 
 N_BINS = 32
+# apply_discretization keeps each action key's continuous values under key + CONTINUOUS_SUFFIX (for the L1 metric).
+CONTINUOUS_SUFFIX = "_continuous"
 # Normalization constants DINOv2 was pretrained with (ImageNet RGB statistics).
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -48,44 +51,184 @@ def sum_next_actions(actions, horizon):
 def open_combined_dataset(path_data, oxe_dataset_name, data_name_lst=None, image_encoder=None, action_horizon=1,
                           raw_images=False):
     """
-    Load combined dataset from HDF5, returns list[dict] and metadata. With image_encoder, each episode's frames
-    are replaced by their features (see encode_frames) right after reading, so the images of all episodes
-    are never in memory together. With action_horizon > 1, each step's continuous actions are replaced by
-    their sum over the next action_horizon steps of the episode (see sum_next_actions), before discretization.
-    With raw_images=True (end-to-end fine-tuning), each episode's frames are resized right after reading to
-    uint8 (3, RAW_IMAGE_SIZE, RAW_IMAGE_SIZE) tensors, not normalized (see resize_frames_uint8).
+    Load combined dataset from one HDF5 file (or a list of files), returns list[dict] and metadata.
+    Kept for existing callers (e.g. notebooks/run_pipeline.ipynb); see open_merged_datasets for the details.
+
+        Args:
+            path_data: str
+                directory of the HDF5 files.
+            oxe_dataset_name: str | list[str]
+                HDF5 file name(s) without ".h5".
+            data_name_lst: list[str] | None
+                OXE datasets to read (None: every dataset in the files).
+            image_encoder: DinoV2Encoder | None
+                frozen encoder: frames are replaced by its features while reading.
+            action_horizon: int
+                each step's continuous action is summed over this many steps (see sum_next_actions).
+            raw_images: bool
+                frames are stored as uint8 (3, RAW_IMAGE_SIZE, RAW_IMAGE_SIZE).
+
+        Returns:
+            data: list[dict]
+                one dict per step, in time order within each episode.
+            metadata: dict
+                per dataset: actions_metadata, image/action/language keys, total_samples.
+    """
+    return open_merged_datasets(path_data, oxe_dataset_name, data_name_lst, image_encoder, action_horizon,
+                                raw_images)
+
+
+def _episode_number(group_key, file_name, data_name):
+    """
+    Takes the global episode number from an HDF5 group name "episode_{i}" (written by download_oxe_data.py).
+
+        Args:
+            group_key: str
+                name of the episode group.
+            file_name: str
+                HDF5 file the group is in (for the error message).
+            data_name: str
+                OXE dataset the group belongs to (for the error message).
+
+        Returns:
+            number: int
+                the episode number i.
+    """
+    match = re.fullmatch(r"episode_(\d+)", group_key)
+    if match is None:
+        raise ValueError(f"{file_name}.h5/{data_name}/{group_key}: expected an episode group named 'episode_<number>'.")
+    return int(match.group(1))
+
+
+def open_merged_datasets(path_data, file_names, data_name_lst=None, image_encoder=None, action_horizon=1,
+                         raw_images=False):
+    """
+    Reads one or several HDF5 files (e.g. episode ranges downloaded in parts) as one dataset, merging while reading
+    (no combined .h5 copy is written). Episodes keep their global number from the group name "episode_{i}"; the
+    same (dataset, episode) in two files raises a ValueError, as does an "actions_metadata" attribute that differs
+    between files. Samples are ordered by dataset, then episode number, then time, so every episode's steps are
+    contiguous and in time order. Episode lengths are read first; with image_encoder or raw_images (frames of one
+    shape) the image tensor is preallocated and filled episode by episode, and the samples hold views of its rows,
+    so _build_shared_data uses it without a copy. With image_encoder, frames are replaced by its cache_features
+    right after reading; with raw_images, they are resized to uint8 (3, RAW_IMAGE_SIZE, RAW_IMAGE_SIZE) tensors (see
+    resize_frames_uint8); with action_horizon > 1, each step's continuous actions are summed over the next
+    action_horizon steps of the episode (see sum_next_actions), before discretization.
+
+        Args:
+            path_data: str
+                directory of the HDF5 files.
+            file_names: str | list[str]
+                HDF5 file name(s) without ".h5".
+            data_name_lst: list[str] | None
+                OXE datasets to read (None: every dataset found in the files).
+            image_encoder: DinoV2Encoder | None
+                frozen encoder whose features replace the frames.
+            action_horizon: int
+                number of consecutive actions summed per step (1: unchanged).
+            raw_images: bool
+                store resized uint8 frames for end-to-end fine-tuning (excludes image_encoder).
+
+        Returns:
+            data: list[dict]
+                one dict per step: action keys (gripper dropped), image keys, language keys, "episode_idx" (global
+                episode number) and "dataset_name".
+            metadata: dict
+                per dataset: "actions_metadata", "image_keys", "action_keys", "language_keys", "total_samples"
+                (steps over all files and episodes).
     """
     if raw_images and image_encoder is not None:
         raise ValueError("raw_images=True stores frames for an encoder that trains; it excludes image_encoder.")
     import h5py
-    data, metadata = [], {}
-    with h5py.File(f"{path_data}/{oxe_dataset_name}.h5", "r") as f:
-        names = data_name_lst if data_name_lst else f.keys()
+    file_names = [file_names] if isinstance(file_names, str) else list(file_names)
+    if len(set(file_names)) != len(file_names):
+        raise ValueError(f"oxe_dataset_name lists a file twice: {file_names}.")
+    files = {name: h5py.File(f"{path_data}/{name}.h5", "r") for name in file_names}
+    try:
+        # 1) Scan the files (group names, attributes and shapes only): episodes, lengths, image rows to allocate.
+        names = data_name_lst if data_name_lst else list(dict.fromkeys(k for f in files.values() for k in f.keys()))
+        plan, metadata, n_rows, frame_bytes = {}, {}, {}, 0
         for data_name in names:
-            if data_name not in f:
-                print(f"Warning: Dataset '{data_name}' not found. Skipping.")
+            present = [n for n in file_names if data_name in files[n]]
+            for n in file_names:
+                if n not in present:
+                    print(f"Warning: Dataset '{data_name}' not found in {n}.h5. Skipping it there.")
+            if not present:
                 continue
-            grp = f[data_name]
-            metadata[data_name] = {"actions_metadata": json.loads(grp.attrs["actions_metadata"])}
-            print(f"n_episodes: {len(grp.keys())}")
-            for ep_idx, ep_key in enumerate(grp.keys()):
-                g = grp[ep_key]
-                images = {k: read_frames(g["images"][k], image_encoder, raw_images) for k in g["images"].keys()}
+            action_meta = {n: json.loads(files[n][data_name].attrs["actions_metadata"]) for n in present}
+            if any(m != action_meta[present[0]] for m in action_meta.values()):
+                raise ValueError(f"Dataset '{data_name}': the attribute actions_metadata differs between the files "
+                                 f"{present}; they cannot be merged.")
+            source, episodes = {}, []  # source: episode number -> file
+            for n in present:
+                for key in files[n][data_name].keys():
+                    number = _episode_number(key, n, data_name)
+                    if number in source:
+                        raise ValueError(f"Dataset '{data_name}': episode {number} is in both {source[number]}.h5 "
+                                         f"and {n}.h5.")
+                    source[number] = n
+                    g = files[n][data_name][key]
+                    n_steps = g["actions"][next(iter(g["actions"].keys()))].shape[0]
+                    image_keys = list(g["images"].keys())
+                    for k in image_keys:
+                        n_rows[k] = n_rows.get(k, 0) + n_steps
+                        frame_bytes += int(np.prod(g["images"][k].shape)) * g["images"][k].dtype.itemsize
+                    episodes.append((number, n, key, n_steps))
+            episodes.sort()  # by global episode number
+            plan[data_name] = episodes
+            g = files[episodes[0][1]][data_name][episodes[0][2]]
+            metadata[data_name] = {"actions_metadata": action_meta[present[0]],
+                                   "image_keys": list(g["images"].keys()), "action_keys": list(g["actions"].keys()),
+                                   "language_keys": list(g["language"].keys()),
+                                   "total_samples": sum(e[3] for e in episodes)}
+            per_file = ", ".join(f"{sum(source[e[0]] == n for e in episodes)} from {n}.h5" for n in present)
+            print(f"{data_name}: n_episodes: {len(episodes)} ({per_file}), "
+                  f"{metadata[data_name]['total_samples']} steps", flush=True)
+
+        preallocate = raw_images or image_encoder is not None  # frames of one shape per image key
+        if raw_images:
+            size = sum(n_rows.values()) * 3 * RAW_IMAGE_SIZE ** 2
+            print(f"Expected size of the uint8 frames: {', '.join(f'{k} ({r}, 3, {RAW_IMAGE_SIZE}, {RAW_IMAGE_SIZE})' for k, r in n_rows.items())} "
+                  f"= {size / 1e9:.1f} GB (stored frames {frame_bytes / 1e9:.1f} GB in the files)", flush=True)
+        elif image_encoder is None:
+            print(f"Expected size of the frames as stored: {frame_bytes / 1e9:.1f} GB (image_resizing then turns "
+                  f"them into float32 (3, 224, 224))", flush=True)
+
+        # 2) Read episode by episode, filling the preallocated image tensors.
+        data, buffers, filled = [], {}, {}
+        for data_name, episodes in plan.items():
+            for number, n, key, n_steps in episodes:
+                g = files[n][data_name][key]
+                images = {}
+                for k in g["images"].keys():
+                    frames = read_frames(g["images"][k], image_encoder, raw_images)
+                    if len(frames) != n_steps:
+                        raise ValueError(f"{n}.h5/{data_name}/{key}: {len(frames)} frames '{k}' for {n_steps} actions.")
+                    if preallocate:
+                        if k not in buffers:  # the first episode gives the per-frame shape and dtype
+                            buffers[k], filled[k] = torch.empty((n_rows[k], *frames.shape[1:]), dtype=frames.dtype), 0
+                            if image_encoder is not None:
+                                print(f"Expected size of the features '{k}': {tuple(buffers[k].shape)} "
+                                      f"{buffers[k].dtype} = {buffers[k].numel() * buffers[k].element_size() / 1e9:.1f} GB",
+                                      flush=True)
+                        buf, r = buffers[k], filled[k]
+                        if frames.shape[1:] != buf.shape[1:] or frames.dtype != buf.dtype:
+                            raise ValueError(f"{n}.h5/{data_name}/{key}: frames '{k}' of shape {tuple(frames.shape[1:])} "
+                                             f"{frames.dtype}, expected {tuple(buf.shape[1:])} {buf.dtype}.")
+                        buf[r:r + n_steps] = frames
+                        frames, filled[k] = buf[r:r + n_steps], r + n_steps  # the samples hold views of its rows
+                    images[k] = frames
                 actions = {k: sum_next_actions(g["actions"][k][:], action_horizon)  # horizon 1: unchanged
                            for k in g["actions"].keys()}
                 lang = {k: g["language"][k][:] for k in g["language"].keys()}
-                n_steps = next(iter(actions.values())).shape[0]
                 for t in range(n_steps):
                     sample = {k: v[t][:-1] if v.ndim == 2 else v[t] for k, v in actions.items()}
                     sample.update({k: v[t] for k, v in images.items()})
                     sample.update({k: v[t] for k, v in lang.items()})
-                    sample["episode_idx"], sample["dataset_name"] = ep_idx, data_name
+                    sample["episode_idx"], sample["dataset_name"] = number, data_name
                     data.append(sample)
-            meta = metadata[data_name]
-            meta["image_keys"] = list(g["images"].keys())
-            meta["action_keys"] = list(g["actions"].keys())
-            meta["language_keys"] = list(g["language"].keys())
-            meta["total_samples"] = n_steps * len(grp.keys())
+    finally:
+        for f in files.values():
+            f.close()
     return data, metadata
 
 
@@ -112,7 +255,10 @@ def undiscretize(bin_indices, p1, p99, n_bins=N_BINS):
 
 
 def apply_discretization(data, metadata, n_bins=N_BINS):
-    """Apply discretization per dataset, return (discretized_data, percentiles)."""
+    """
+    Apply discretization per dataset, return (discretized_data, percentiles). Each action key's continuous values
+    are kept as float32 under key + CONTINUOUS_SUFFIX (e.g. "actions_continuous"), for the L1 metric.
+    """
     action_percentiles, data_discretized = {}, []
     for data_name in metadata:
         keys = metadata[data_name]["action_keys"]
@@ -125,7 +271,8 @@ def apply_discretization(data, metadata, n_bins=N_BINS):
             p1, p99 = np.percentile(stacked, [1, 99], axis=0)
             action_percentiles[data_name][key] = {"p1": p1, "p99": p99}
             disc = discretize(stacked, p1, p99, n_bins)
-            for s, d in zip(batch_disc, disc.reshape(len(batch), -1)):
+            for s, d, c in zip(batch_disc, disc.reshape(len(batch), -1), stacked.astype(np.float32)):
+                s[key + CONTINUOUS_SUFFIX] = c.squeeze()  # the targets stay the bins; this is only reported
                 s[key] = d.squeeze()
         data_discretized.extend(batch_disc)
     return data_discretized, action_percentiles
@@ -167,14 +314,20 @@ def compute_action_class_weights(train_loader, n_bins=32, n_actions=6, max_weigh
 # ─────────────────────────────────────────────────────────────────────────────
 
 def filter_keys(data, keys_to_keep, renaming_keys=None):
-    """Filter samples to specified keys and optionally rename them."""
+    """
+    Filter samples to specified keys and optionally rename them. The continuous copy of a kept action key
+    (key + CONTINUOUS_SUFFIX, see apply_discretization) is kept and renamed with it, without being listed.
+    """
     renaming_keys = renaming_keys or {}
     filtered = []
     for s in data:
         keys = keys_to_keep[s["dataset_name"]]
         sample = {k: s[k] for k in keys}
+        sample.update({k + CONTINUOUS_SUFFIX: s[k + CONTINUOUS_SUFFIX] for k in keys if k + CONTINUOUS_SUFFIX in s})
         for old, new in renaming_keys.get(s["dataset_name"], []):
             sample[new] = sample.pop(old)
+            if old + CONTINUOUS_SUFFIX in sample:
+                sample[new + CONTINUOUS_SUFFIX] = sample.pop(old + CONTINUOUS_SUFFIX)
         filtered.append(sample)
     return filtered
 
@@ -389,6 +542,7 @@ class SharedMemoryRobotDataset(Dataset):
             "image": (torch.stack((self.images[actual], self.images[actual + self.frame_gap])) if self.frame_gap
                       else self.images[actual]),
             "actions": self.actions[actual],
+            "actions_continuous": self.actions_continuous[actual],  # float32, for the L1 metric only
             "language_embedding": self.language_embeddings[actual],
             "dataset_id": self.dataset_ids[actual],
             "episode_idx": self.episode_indices[actual],
@@ -442,6 +596,7 @@ def get_dataloaders_oxe(cfg, n_bins=N_BINS, keys_to_keep=None, renaming_keys=Non
     import torch.distributed as dist
     settings = get_settings(settings=str(Path(__file__).resolve().parent.parent / f"{cfg}"))
     oxe_name, path_data = settings["oxe_dataset_name"], settings["path_data"]
+    source_files = [oxe_name] if isinstance(oxe_name, str) else list(oxe_name)  # HDF5 files merged into one dataset
     if data_name_lst is None: data_name_lst = settings.get("data_name_lst")
     keys_to_keep = keys_to_keep or settings["keys_to_keep"]
     renaming_keys = renaming_keys or settings["renaming_keys"]
@@ -456,8 +611,8 @@ def get_dataloaders_oxe(cfg, n_bins=N_BINS, keys_to_keep=None, renaming_keys=Non
 
     loaded = None
     if rank == 0 and not (preprocessed_path and dataset_path.exists()):
-        data, metadata = open_combined_dataset(path_data, oxe_name, data_name_lst, image_encoder, action_horizon,
-                                               raw_images)
+        data, metadata = open_merged_datasets(path_data, source_files, data_name_lst, image_encoder, action_horizon,
+                                              raw_images)
         print(f"Total samples: {len(data)}", flush=True)
         data, action_pct = apply_discretization(data, metadata, n_bins)
         data = filter_keys(data, keys_to_keep, renaming_keys)
@@ -467,7 +622,7 @@ def get_dataloaders_oxe(cfg, n_bins=N_BINS, keys_to_keep=None, renaming_keys=Non
         loaded = {**_build_shared_data(data, metadata), "metadata": metadata, "action_percentiles": action_pct,
                   "lang_dim": lang_dim,
                   "image_normalization": "in_model" if raw_images else {"mean": IMAGENET_MEAN, "std": IMAGENET_STD},
-                  "image_features": features, "action_horizon": action_horizon}
+                  "image_features": features, "action_horizon": action_horizon, "source_files": source_files}
         del data  # release the per-sample copies
         if world_size > 1 or preprocessed_path:
             dataset_path.parent.mkdir(parents=True, exist_ok=True)
@@ -497,6 +652,12 @@ def get_dataloaders_oxe(cfg, n_bins=N_BINS, keys_to_keep=None, renaming_keys=Non
     if loaded.get("action_horizon", 1) != action_horizon:  # files written before frame_gap hold single actions
         raise ValueError(f"{dataset_path} holds actions summed over {loaded.get('action_horizon', 1)} steps, but this "
                          f"run needs {action_horizon}. Delete it or run without --preprocessed_path.")
+    if "actions_continuous" not in loaded:  # files written before the L1 metric hold only the bins
+        raise ValueError(f"{dataset_path} has no continuous actions (needed for the L1 metric). Delete it and "
+                         f"preprocess again (run without --preprocessed_path, or delete the file first).")
+    if loaded.get("source_files") != source_files:
+        raise ValueError(f"{dataset_path} was built from {loaded.get('source_files') or 'unknown files'}, but this "
+                         f"run needs {source_files}. Delete it or run without --preprocessed_path.")
 
     dataset = SharedMemoryRobotDataset(loaded, frame_gap=frame_gap)
     train_idx, val_idx = split_by_episode(dataset)
@@ -509,13 +670,38 @@ def get_dataloaders_oxe(cfg, n_bins=N_BINS, keys_to_keep=None, renaming_keys=Non
             _make_dataloader(dataset, val_idx, world_size, rank, batch_size, False), loaded["lang_dim"])
 
 
+def _stack_rows(rows):
+    """
+    Stacks per-sample tensors into one tensor, without a copy when they already are the consecutive rows of one
+    tensor (open_merged_datasets fills a preallocated image tensor while reading), so images are never in memory
+    twice.
+
+        Args:
+            rows: list[torch.Tensor]
+                one tensor per sample, all of the same shape.
+
+        Returns:
+            stacked: torch.Tensor
+                (len(rows), *rows[0].shape); the preallocated tensor itself when rows are its rows in order.
+    """
+    base = rows[0]._base
+    if base is not None and base.is_contiguous() and base.shape == (len(rows), *rows[0].shape):
+        start, step = base.data_ptr(), base.stride(0) * base.element_size()
+        if all(r._base is base and r.shape == rows[0].shape and r.data_ptr() == start + i * step
+               for i, r in enumerate(rows)):
+            return base
+    return torch.stack(rows)
+
+
 def _build_shared_data(data, metadata):
     """Stack the preprocessed samples into tensors (shared by DDP processes through memory mapping)."""
     names = list(metadata.keys())
     name_to_id = {n: i for i, n in enumerate(names)}
     return {
-        "images": torch.stack([s["image"] for s in data]),  # keeps the dtype: uint8 frames, float16 tokens
+        "images": _stack_rows([s["image"] for s in data]),  # keeps the dtype: uint8 frames, float16 tokens
         "actions": torch.as_tensor(np.stack([s["actions"] for s in data]), dtype=torch.int64),
+        "actions_continuous": torch.as_tensor(np.stack([s["actions" + CONTINUOUS_SUFFIX] for s in data]),
+                                              dtype=torch.float32),  # same rows as "actions", for the L1 metric
         "language_embeddings": torch.stack([s["language_embedding"] for s in data]).float(),
         "dataset_ids": torch.tensor([name_to_id[s["dataset_name"]] for s in data], dtype=torch.int64),
         "episode_indices": torch.tensor([s["episode_idx"] for s in data], dtype=torch.int64),

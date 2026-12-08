@@ -184,6 +184,28 @@ def save_hdf5_dataset(path_data: str, data_name_lst: list, start_episode: int, e
     print(f"Size of file {file_path}: {size_bytes / (1024 ** 3):.2f} GB")
 
 
+def get_download_name(settings: dict):
+    """
+    Name of the single HDF5 file a download writes: "download_dataset_name", or "oxe_dataset_name" when that is a
+    string. Training configs may list several files under "oxe_dataset_name" (merged while preprocessing), which
+    cannot name one output file.
+
+        Args:
+            settings: dict
+                the loaded .json config.
+
+        Returns:
+            name: str
+                output file name without ".h5".
+    """
+    key = "download_dataset_name" if "download_dataset_name" in settings else "oxe_dataset_name"
+    name = settings.get(key)
+    if not isinstance(name, str):
+        raise ValueError(f"The download writes one HDF5 file, but '{key}' is {name!r}. Set 'download_dataset_name' "
+                         f"to the output file name (without .h5).")
+    return name
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     # python download_oxe_data.py --settings cfg.json
@@ -195,7 +217,7 @@ if __name__ == "__main__":
     data_name_lst = settings["data_name_lst"] # characteristics: Franka, Single Arm, EEF Position.
     start_episode = settings["start_episode"]  # inclusive
     end_episode = settings["end_episode"]      # exclusive
-    oxe_dataset_name = settings["oxe_dataset_name"]
+    oxe_dataset_name = get_download_name(settings)  # one output file
 
     save_hdf5_dataset(path_data=str(Path(__file__).resolve().parent.parent / "data"), 
                     data_name_lst=data_name_lst,

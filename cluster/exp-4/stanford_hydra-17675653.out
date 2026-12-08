@@ -1,0 +1,62 @@
+JOB START: Mon Nov 30 11:00:26 CET 2026
+JOB ID: 17675653
+CPUs: 32
+DDP processes: 1
+OMP threads: 32
+Modules loaded: Mon Nov 30 11:00:31 CET 2026
+Environment activated: Mon Nov 30 11:00:31 CET 2026
+/mnt/vast-standard/home/fiorenza/u24781/.project/dir.project/users/fiorenza/conda_envs/robotic/bin/python
+Python 3.10.20
+Launching torchrun: Mon Nov 30 11:00:32 CET 2026
+Batch size=64 (global 64), Rank=0, Local_rank=0, World_size=1, CPUs=32, OMP_THREADS=32, Available_CPUs=32, PyTorch threads: 32
+
+Vision-only Model
+Using cache found in /user/fiorenza/u24781/.cache/torch/hub/facebookresearch_dinov2_main
+/user/fiorenza/u24781/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/swiglu_ffn.py:51: UserWarning: xFormers is not available (SwiGLU)
+  warnings.warn("xFormers is not available (SwiGLU)")
+/user/fiorenza/u24781/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/attention.py:33: UserWarning: xFormers is not available (Attention)
+  warnings.warn("xFormers is not available (Attention)")
+/user/fiorenza/u24781/.cache/torch/hub/facebookresearch_dinov2_main/dinov2/layers/block.py:40: UserWarning: xFormers is not available (Block)
+  warnings.warn("xFormers is not available (Block)")
+n_episodes: 150
+Total samples: 95711
+3 unique instructions
+Preprocessing time: 9.87 min, inputs (95711, 3, 224, 224) torch.uint8
+
+===== PREVIOUS-ACTION BASELINE (validation, prediction = bins of the previous step) =====
+stanford_hydra_dataset_converted_externally_to_rlds: 9074 pairs
+Action 0: accuracy=0.416, accuracy within 1 bin=0.779
+Action 1: accuracy=0.451, accuracy within 1 bin=0.792
+Action 2: accuracy=0.400, accuracy within 1 bin=0.769
+Action 3: accuracy=0.305, accuracy within 1 bin=0.654
+Action 4: accuracy=0.308, accuracy within 1 bin=0.662
+Action 5: accuracy=0.383, accuracy within 1 bin=0.740
+Mean over actions: accuracy=0.377, accuracy within 1 bin=0.733
+epoch   0 | train 2.9111/0.1461 | val 2.7442/0.1622 | lr 4.00e-06 | 68.37 min
+epoch   1 | train 2.5997/0.1811 | val 2.5728/0.1785 | lr 7.32e-05 | 64.83 min
+epoch   2 | train 2.4787/0.1969 | val 2.5439/0.1850 | lr 9.99e-05 | 61.59 min
+epoch   3 | train 2.4184/0.2084 | val 2.5161/0.1848 | lr 9.94e-05 | 60.04 min
+epoch   4 | train 2.3611/0.2195 | val 2.5260/0.1899 | lr 9.83e-05 | 74.28 min
+epoch   5 | train 2.3002/0.2312 | val 2.5322/0.1895 | lr 9.67e-05 | 68.16 min
+epoch   6 | train 2.2418/0.2447 | val 2.5600/0.1890 | lr 9.45e-05 | 59.28 min
+epoch   7 | train 2.1828/0.2594 | val 2.6015/0.1906 | lr 9.18e-05 | 60.03 min
+epoch   8 | train 2.1206/0.2737 | val 2.6506/0.1873 | lr 8.86e-05 | 74.11 min
+epoch   9 | train 2.0545/0.2909 | val 2.6754/0.1882 | lr 8.50e-05 | 71.57 min
+epoch  10 | train 1.9888/0.3092 | val 2.7509/0.1807 | lr 8.10e-05 | 59.88 min
+epoch  11 | train 1.9220/0.3264 | val 2.8030/0.1788 | lr 7.67e-05 | 59.63 min
+epoch  12 | train 1.8548/0.3457 | val 2.9010/0.1805 | lr 7.20e-05 | 60.07 min
+epoch  13 | train 1.7910/0.3655 | val 3.0112/0.1755 | lr 6.71e-05 | 61.38 min
+epoch  14 | train 1.7255/0.3852 | val 3.1008/0.1768 | lr 6.20e-05 | 66.91 min
+epoch  15 | train 1.6568/0.4052 | val 3.1761/0.1765 | lr 5.68e-05 | 61.20 min
+epoch  16 | train 1.5936/0.4255 | val 3.2741/0.1789 | lr 5.15e-05 | 59.65 min
+epoch  17 | train 1.5364/0.4448 | val 3.3902/0.1725 | lr 4.61e-05 | 58.60 min
+epoch  18 | train 1.4745/0.4640 | val 3.5003/0.1720 | lr 4.08e-05 | 59.06 min
+epoch  19 | train 1.4137/0.4837 | val 3.6232/0.1704 | lr 3.57e-05 | 61.14 min
+============ Job Information ===================================================
+Submitted: 2026-11-30T11:00:23
+Started: 2026-11-30T11:00:23
+Ended: 2026-12-01T08:34:46
+Elapsed: 1295 min, Limit: 2880 min, Difference: 1585 min
+CPUs: 32, Nodes: 1
+Estimated credit Consumption: 345.33 core-hours
+================================================================================

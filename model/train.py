@@ -4,11 +4,13 @@ from contextlib import nullcontext
 from functools import partial
 
 from .models import VisionTransformer, DinoV2Encoder, ActionHead, ActionQueryHead, RoboticActionModel
-from preprocessing.preprocessing import get_dataloaders_oxe, compute_action_class_weights, make_fixed_overfit_loaders
+from preprocessing.preprocessing import (get_dataloaders_oxe, compute_action_class_weights, make_fixed_overfit_loaders,
+                                         undiscretize)
 from preprocessing.utils import get_settings
 
 import torch
 import torch.nn.functional as F
+from torch.utils.data import Subset
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import OneCycleLR
 import torch.distributed as dist
@@ -104,18 +106,88 @@ def action_accuracy(logits, targets):
     return (logits.argmax(dim=-1) == targets).float().mean().item()
 
 
+def base_dataset(loader):
+    """
+    The dataset under a loader's (possibly nested) Subsets, e.g. the SharedMemoryRobotDataset of the validation
+    loader or of the overfit loaders.
+
+        Args:
+            loader: torch.utils.data.DataLoader
+                loader over a dataset or over Subsets of one.
+
+        Returns:
+            dataset: torch.utils.data.Dataset
+                the innermost dataset.
+    """
+    dataset = loader.dataset
+    while isinstance(dataset, Subset):
+        dataset = dataset.dataset
+    return dataset
+
+
+def action_ranges(loader, device):
+    """
+    Each dataset's 1st and 99th action percentiles (the range the bins span), to decode bins and normalize L1.
+
+        Args:
+            loader: torch.utils.data.DataLoader
+                loader over (Subsets of) a SharedMemoryRobotDataset with action_percentiles.
+            device: torch.device | str
+                device of the returned tensors.
+
+        Returns:
+            ranges: dict
+                {dataset_name: (p1, p99)}, float32 tensors of shape (6,).
+    """
+    to = partial(torch.as_tensor, dtype=torch.float32, device=device)
+    return {name: (to(p["actions"]["p1"]), to(p["actions"]["p99"]))
+            for name, p in base_dataset(loader).action_percentiles.items()}
+
+
+def normalized_l1(pred_bins, continuous, p1, p99, n_bins=N_BINS):
+    """
+    L1 error of the predicted bins' centres against the continuous actions, as a fraction of each dimension's
+    p1-p99 range (one bin = 1/n_bins). A reported metric only: the loss stays cross-entropy on the bins.
+    Dividing by p99 - p1 puts all 6 action dimensions on the same scale. Averaging their raw errors would 
+    be dominated by whichever dimension happens to have the largest numbers.
+
+        Args:
+            pred_bins: torch.Tensor
+                (B, D) predicted bin indices (logits.argmax(-1)).
+            continuous: torch.Tensor
+                (B, D) continuous actions (summed over frame_gap steps when the bins are).
+            p1: torch.Tensor
+                (D,) 1st percentile of the dataset's actions.
+            p99: torch.Tensor
+                (D,) 99th percentile of the dataset's actions.
+            n_bins: int
+                number of bins between p1 and p99.
+
+        Returns:
+            l1: torch.Tensor
+                (B, D) float32 |centre(pred_bins) - continuous| / (p99 - p1).
+    """
+    pred = undiscretize(pred_bins, p1, p99, n_bins)
+    return (pred - continuous.float()).abs() / (p99 - p1).clamp_min(1e-8)
+
+
 def run_one_epoch(model, loader, device, loss_fn, optimizer=None, scheduler=None):
-    """One pass over the loader, training when an optimizer is given. Returns (mean loss, mean accuracy)."""
+    """
+    One pass over the loader, training when an optimizer is given. Returns (mean loss, mean accuracy, mean L1);
+    L1 is normalized_l1 averaged over action dimensions and samples, all three weighted by sample count.
+    """
     is_train = optimizer is not None
     model.train(is_train)
     use_lang = getattr(model, "module", model).vit.use_lang  # unwrap DDP
-    total_loss, total_acc, total_samples = 0.0, 0.0, 0
+    ranges = action_ranges(loader, device)  # per dataset (p1, p99): decodes the predicted bins
+    total_loss, total_acc, total_l1, total_samples = 0.0, 0.0, 0.0, 0
 
     with torch.set_grad_enabled(is_train):
         for batch in loader:
             images = batch["image"].to(device, non_blocking=True)  # images (uint8: raw) or cached features
             language = batch["language_embedding"].to(device) if use_lang else None
             targets = batch["actions"].to(device).long()
+            continuous = batch["actions_continuous"].to(device)  # reported L1 only
             dataset_names = batch["dataset_name"]
 
             batch_loss, batch_n = 0.0, 0
@@ -130,6 +202,8 @@ def run_one_epoch(model, loader, device, loss_fn, optimizer=None, scheduler=None
                 batch_n += b
                 total_loss += loss.item() * b
                 total_acc += action_accuracy(logits, targets[idx]) * b
+                total_l1 += normalized_l1(logits.detach().argmax(dim=-1), continuous[idx],
+                                          *ranges[dataset_name]).mean(dim=1).sum().item()
                 total_samples += b
 
             if is_train:
@@ -139,7 +213,7 @@ def run_one_epoch(model, loader, device, loss_fn, optimizer=None, scheduler=None
                 if scheduler is not None:
                     scheduler.step()  # the learning rate changes every batch
 
-    return total_loss / total_samples, total_acc / total_samples
+    return total_loss / total_samples, total_acc / total_samples, total_l1 / total_samples
 
 
 @torch.no_grad()
@@ -148,16 +222,19 @@ def diagnose_action_bins(model, loader, device, n_actions=6, n_bins=N_BINS):
     """
     Checks whether the model predicts only a subset of the action bins present in the targets, and compares
     exact and ±1-bin accuracy with the best constant prediction (majority baselines). A ±1-bin hit counts
-    neighbouring bins as correct. Aggregates statistics across all DDP processes.
+    neighbouring bins as correct. Also reports the normalized L1 per action dimension (see normalized_l1).
+    Aggregates statistics across all DDP processes.
     """
     is_ddp = dist.is_available() and dist.is_initialized()
     base_model = getattr(model, "module", model)  # avoids DDP forward synchronization during evaluation
     base_model.eval()
+    ranges = action_ranges(loader, "cpu")
 
     # Integer counts, accumulated locally on each process.
     target_counts = torch.zeros(n_actions, n_bins, dtype=torch.long)
     pred_counts = torch.zeros(n_actions, n_bins, dtype=torch.long)
     correct = torch.zeros(2, n_actions, dtype=torch.long)  # rows: exact bin, within ±1 bin
+    l1_sum = torch.zeros(n_actions, dtype=torch.float64)  # normalized L1, summed over samples
 
     for batch in loader:
         language = batch["language_embedding"] if base_model.vit.use_lang else None
@@ -170,18 +247,20 @@ def diagnose_action_bins(model, loader, device, n_actions=6, n_bins=N_BINS):
             p, t = logits.argmax(dim=-1).cpu(), batch["actions"][idx].long()
             error = (p - t).abs()
             correct += torch.stack([(error == 0).sum(0), (error <= 1).sum(0)])
+            l1_sum += normalized_l1(p, batch["actions_continuous"][idx], *ranges[dataset_name]).sum(0).double()
             for d in range(n_actions):
                 target_counts[d] += torch.bincount(t[:, d], minlength=n_bins)
                 pred_counts[d] += torch.bincount(p[:, d], minlength=n_bins)
 
     if is_ddp:  # sum the raw counts of all processes (NCCL requires CUDA tensors; Gloo can use CPU tensors)
-        size = n_actions * n_bins
-        stats = torch.cat([target_counts.flatten(), pred_counts.flatten(), correct.flatten()])
-        stats = stats.to(device if dist.get_backend() == "nccl" else "cpu")
+        size = n_actions * n_bins  # float64 holds the counts exactly
+        stats = torch.cat([target_counts.flatten(), pred_counts.flatten(), correct.flatten()]).double()
+        stats = torch.cat([stats, l1_sum]).to(device if dist.get_backend() == "nccl" else "cpu")
         dist.all_reduce(stats, op=dist.ReduceOp.SUM)
-        target_counts, pred_counts, correct = stats.cpu().split([size, size, 2 * n_actions])
-        target_counts, pred_counts = target_counts.view(n_actions, n_bins), pred_counts.view(n_actions, n_bins)
-        correct = correct.view(2, n_actions)
+        target_counts, pred_counts, correct, l1_sum = stats.cpu().split([size, size, 2 * n_actions, n_actions])
+        target_counts = target_counts.round().long().view(n_actions, n_bins)
+        pred_counts = pred_counts.round().long().view(n_actions, n_bins)
+        correct = correct.round().long().view(2, n_actions)
 
     # Calculate metrics using globally aggregated counts.
     results = {}
@@ -196,6 +275,7 @@ def diagnose_action_bins(model, loader, device, n_actions=6, n_bins=N_BINS):
             "majority_baseline": target_counts[d].max().item() / total,
             "accuracy_within_1_bin": correct[1, d].item() / total,
             "majority_baseline_within_1_bin": (padded[:-2] + padded[1:-1] + padded[2:]).max().item() / total,
+            "l1": l1_sum[d].item() / total,  # |bin centre - continuous action| / (p99 - p1)
             "unique_predicted_bins": predicted.sum().item(),  # how many different bins were predicted
             "unique_target_bins": present.sum().item(),  # how many different bins could have been predicted
             "target_bin_coverage": (predicted & present).sum().item() / present.sum().item(),  # fraction predicted
@@ -206,8 +286,79 @@ def diagnose_action_bins(model, loader, device, n_actions=6, n_bins=N_BINS):
                                               else f"{k.replace('_', ' ')}={v}" for k, v in results[d].items()),
                   flush=True)
     if results and (not is_ddp or dist.get_rank() == 0):  # the mean is comparable with the per-epoch accuracy
-        means = {k: np.mean([r[k] for r in results.values()]) for k in list(next(iter(results.values())))[:4]}
+        means = {k: np.mean([r[k] for r in results.values()]) for k in
+                 ("accuracy", "majority_baseline", "accuracy_within_1_bin", "majority_baseline_within_1_bin", "l1")}
         print("Mean over actions: " + ", ".join(f"{k.replace('_', ' ')}={v:.3f}" for k, v in means.items()), flush=True)
+    return results
+
+
+def previous_action_baseline(loader, n_bins=N_BINS, train_loader=None):
+    """
+    Model-free baselines on the validation set, per dataset and action dimension: (a) copying the previous step of
+    the same episode: exact and ±1-bin accuracy of its stored bins, and the normalized L1 of its continuous action;
+    (b) with train_loader, the normalized L1 of always predicting the median training action, over all validation
+    steps (as the model's val L1). L1 is |prediction - continuous action| / (p99 - p1), as in normalized_l1. Uses
+    the full validation index list (every DDP shard), so call it on rank 0 only.
+
+    Args:
+        loader: torch.utils.data.DataLoader
+            DataLoader over a torch.utils.data.Subset of a SharedMemoryRobotDataset (val_loader of
+            get_dataloaders_oxe). The samples are stored in time order and base.actions holds the bin indices (N, 6).
+        n_bins: int
+            number of action bins; targets >= n_bins raise a ValueError.
+        train_loader: torch.utils.data.DataLoader | None
+            training loader over a Subset of the same dataset, for the median action; None skips baseline (b).
+
+    Returns:
+        results: dict
+            {dataset_name: {"accuracy": [per action], "accuracy_within_1_bin": [per action], "l1": [per action],
+            "median_l1": [per action] (with train_loader), "n_pairs": int, "n_steps": int}}; empty when
+            base.frame_gap > 0 (summed targets over overlapping windows).
+    """
+    base = loader.dataset.dataset
+    if getattr(base, "frame_gap", 0) > 0:
+        print(f"Previous-action baseline skipped: frame_gap={base.frame_gap} (targets are sums over overlapping "
+              f"windows).", flush=True)
+        return {}
+
+    val_idx = torch.as_tensor(loader.dataset.indices, dtype=torch.long)
+    episode = base.dataset_ids * (int(base.episode_indices.max()) + 1) + base.episode_indices  # IDs restart per dataset
+    prev = (val_idx - 1).clamp_min(0)
+    keep = (val_idx > 0) & (episode[val_idx] == episode[prev])  # drops the first step of every episode
+    idx, prev = val_idx[keep], prev[keep]
+    targets, preds = base.actions[idx].long(), base.actions[prev].long()
+    if (targets >= n_bins).any():
+        raise ValueError(f"Action targets reach bin {targets.max().item()}, but there are only {n_bins} bins.")
+
+    error = (preds - targets).abs()
+    ids, val_ids = base.dataset_ids[idx], base.dataset_ids[val_idx]
+    train_idx = None if train_loader is None else torch.as_tensor(train_loader.dataset.indices, dtype=torch.long)
+    results = {}
+    print("\n===== MODEL-FREE BASELINES (validation) =====\n"
+          "accuracy, L1: copy the previous step (its bins; its continuous action); median L1: the median training "
+          f"action, over all validation steps. L1 = |error| / (p99 - p1); one bin = 1/{n_bins}.", flush=True)
+    for dataset_id in val_ids.unique().tolist():
+        name = base.dataset_names[dataset_id]
+        pct = base.action_percentiles[name]["actions"]
+        p1, p99 = (torch.as_tensor(pct[k], dtype=torch.float32) for k in ("p1", "p99"))
+        scale = (p99 - p1).clamp_min(1e-8)
+        mask = ids == dataset_id
+        err = error[mask]
+        exact, within_1 = (err == 0).float().mean(0), (err <= 1).float().mean(0)
+        l1 = ((base.actions_continuous[prev[mask]] - base.actions_continuous[idx[mask]]).abs() / scale).mean(0)
+        results[name] = {"accuracy": exact.tolist(), "accuracy_within_1_bin": within_1.tolist(), "l1": l1.tolist(),
+                         "n_pairs": int(mask.sum()), "n_steps": int((val_ids == dataset_id).sum())}
+        columns = {"accuracy": exact, "accuracy within 1 bin": within_1, "L1": l1}
+        if train_idx is not None:
+            train_steps = train_idx[base.dataset_ids[train_idx] == dataset_id]
+            median = base.actions_continuous[train_steps].median(dim=0).values
+            median_l1 = ((median - base.actions_continuous[val_idx[val_ids == dataset_id]]).abs() / scale).mean(0)
+            results[name]["median_l1"] = median_l1.tolist()
+            columns["median L1"] = median_l1
+        print(f"{name}: {results[name]['n_pairs']} pairs, {results[name]['n_steps']} steps", flush=True)
+        for d in range(error.shape[1]):
+            print(f"Action {d}: " + ", ".join(f"{k}={v[d]:.3f}" for k, v in columns.items()), flush=True)
+        print("Mean over actions: " + ", ".join(f"{k}={v.mean():.3f}" for k, v in columns.items()), flush=True)
     return results
 
 
@@ -267,8 +418,8 @@ def train(model, train_loader, val_loader, device, settings, num_epochs, world_s
                                pct_start=settings.get("warmup_frac", 0.05), cycle_momentum=False)
 
     best_val_loss, start_epoch = float("inf"), 0
-    metrics = {k: np.array([]) for k in
-               ["train_loss", "train_acc", "val_loss", "val_acc"]}
+    metric_names = ["train_loss", "train_acc", "train_l1", "val_loss", "val_acc", "val_l1"]
+    metrics = {k: np.array([]) for k in metric_names}
 
     # Resume
     if ckpt_path.is_file():
@@ -282,8 +433,9 @@ def train(model, train_loader, val_loader, device, settings, num_epochs, world_s
 
         # Only rank 0 reads the HDF5 metrics file.
         if rank == 0 and metrics_path.is_file():
-            with h5py.File(metrics_path, "r") as f:
-                metrics = {k: f[k][()][:start_epoch] for k in f}
+            with h5py.File(metrics_path, "r") as f:  # files written before the L1 metric: NaN for those epochs
+                metrics = {k: f[k][()][:start_epoch] if k in f else np.full(start_epoch, np.nan)
+                           for k in metric_names}
 
         # Share the loaded metrics with all other processes.
         if use_ddp:
@@ -301,20 +453,20 @@ def train(model, train_loader, val_loader, device, settings, num_epochs, world_s
             train_loader.sampler.set_epoch(epoch)  # draw a different random set of training samples every epoch
         epoch_lr = optimizer.param_groups[0]["lr"]
 
-        tl, ta = run_one_epoch(model, train_loader, device, loss_fn, optimizer, scheduler)
-        vl, va = run_one_epoch(model, val_loader, device, loss_fn)
+        values = [*run_one_epoch(model, train_loader, device, loss_fn, optimizer, scheduler),  # loss, acc, L1
+                  *run_one_epoch(model, val_loader, device, loss_fn)]
 
         if use_ddp:
-            vals = torch.tensor([tl, ta, vl, va], dtype=torch.float64,
-                                device=device if dist.get_backend() == "nccl" else "cpu")
+            vals = torch.tensor(values, dtype=torch.float64, device=device if dist.get_backend() == "nccl" else "cpu")
             dist.all_reduce(vals, op=dist.ReduceOp.SUM)
-            tl, ta, vl, va = (vals / world_size).tolist()
+            values = (vals / world_size).tolist()
+        tl, ta, tl1, vl, va, vl1 = values
 
         if rank == 0:
-            print(f"epoch {epoch:3d} | train {tl:.4f}/{ta:.4f} | val {vl:.4f}/{va:.4f} | lr {epoch_lr:.2e} | "
-                  f"{(time.perf_counter() - t_epoch) / 60:.2f} min", flush=True)
+            print(f"epoch {epoch:3d} | train {tl:.4f}/{ta:.4f}/{tl1:.4f} | val {vl:.4f}/{va:.4f}/{vl1:.4f} | "
+                  f"lr {epoch_lr:.2e} | {(time.perf_counter() - t_epoch) / 60:.2f} min", flush=True)
 
-        for k, v in zip(metrics, [tl, ta, vl, va]):
+        for k, v in zip(metric_names, values):  # by name: a resumed metrics file lists its keys alphabetically
             metrics[k] = np.append(metrics[k], v)
 
         if settings.get("save_checkpoint", False) and rank == 0 and vl < best_val_loss:
@@ -416,6 +568,7 @@ if __name__ == "__main__":
         print(f"Preprocessing time: {(time.perf_counter() - t0) / 60:.2f} min, "
               f"inputs {tuple(train_loader.dataset.dataset.images.shape)} "
               f"{train_loader.dataset.dataset.images.dtype}", flush=True)
+        previous_action_baseline(val_loader, train_loader=train_loader)  # before overfit_samples replaces them
     if parameters["use_lang"] and lang_dim != parameters.get("lang_dim", 384):
         raise ValueError(f"Language embeddings have {lang_dim} values, the model expects {parameters.get('lang_dim', 384)}.")
 
