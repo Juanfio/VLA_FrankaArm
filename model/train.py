@@ -6,7 +6,7 @@ from functools import partial
 from .models import VisionTransformer, DinoV2Encoder, ActionHead, ActionQueryHead, RoboticActionModel
 from preprocessing.preprocessing import (get_dataloaders_oxe, compute_action_class_weights, make_fixed_overfit_loaders,
                                          undiscretize)
-from preprocessing.utils import get_settings
+from preprocessing.utils import get_settings, SIM_DATASET_NAME
 
 import torch
 import torch.nn.functional as F
@@ -23,10 +23,28 @@ import h5py
 from datetime import timedelta
 
 N_BINS = 32
-HYDRA = "stanford_hydra_dataset_converted_externally_to_rlds"
+ACTION_DIM = 6  # every dataset's actions after preprocessing: 3 position + 3 orientation deltas (gripper dropped)
+ROOT = Path(__file__).resolve().parent.parent
+CHECKPOINT_METRICS = ("train_loss", "train_acc", "train_l1", "val_loss", "val_acc", "val_l1")
 
 
-def get_model(parameters: dict):
+def get_model(parameters: dict, head_names):
+    """
+    Builds the encoder and one action head per dataset, all of the same architecture and size (ACTION_DIM x N_BINS).
+
+        Args:
+            parameters: dict
+                the settings' model_parameters (encoder, pooling, head, inverse_dynamics, ...).
+            head_names: list[str]
+                datasets that get a head, e.g. the OXE datasets of data_name_lst and SIM_DATASET_NAME.
+
+        Returns:
+            model: RoboticActionModel
+                encoder + heads, on the CPU.
+    """
+    head_names = list(dict.fromkeys(head_names))
+    if not head_names:
+        raise ValueError("get_model needs at least one dataset name for an action head.")
     use_lang = parameters.get("use_lang", False)
     lang_dim = parameters.get("lang_dim", 384) if use_lang else 0
     encoder = parameters.get("encoder", "vit")  # "vit" (from scratch) or a DINOv2 hub name
@@ -62,20 +80,66 @@ def get_model(parameters: dict):
     head_input = embed_dim * (1 if frame_diff else n_frames)
     n_tokens = getattr(vit, "n_tokens", 1)  # vectors per image: 257 for pooling "tokens", 17 for "grid"
     head_type = parameters.get("head", "mlp")
-    if head_type == "mlp":  # attention pooling (several tokens) + MLP
-        head = ActionHead(embed_dim=head_input, action_dim=6, n_bins=N_BINS, use_lang=use_lang, lang_dim=lang_dim,
-                          dropout=dropout, n_tokens=n_tokens)
-    elif head_type == "queries":  # one learnable query per action dimension cross-attends to every token
-        if n_tokens == 1:
-            raise ValueError("head 'queries' needs several tokens per image (DINOv2 pooling 'tokens' or 'grid'), "
-                             "but this encoder gives 1 (pooling 'cls'/'cls_mean' or the from-scratch ViT).")
-        head = ActionQueryHead(embed_dim=head_input, n_tokens=n_tokens, action_dim=6, n_bins=N_BINS,
+    if head_type not in ("mlp", "queries"):
+        raise ValueError(f"head must be 'mlp' or 'queries', got {head_type!r}.")
+    if head_type == "queries" and n_tokens == 1:
+        raise ValueError("head 'queries' needs several tokens per image (DINOv2 pooling 'tokens' or 'grid'), "
+                         "but this encoder gives 1 (pooling 'cls'/'cls_mean' or the from-scratch ViT).")
+
+    def make_head():
+        if head_type == "mlp":  # attention pooling (several tokens) + MLP
+            return ActionHead(embed_dim=head_input, action_dim=ACTION_DIM, n_bins=N_BINS, use_lang=use_lang,
+                              lang_dim=lang_dim, dropout=dropout, n_tokens=n_tokens)
+        # one learnable query per action dimension cross-attends to every token
+        return ActionQueryHead(embed_dim=head_input, n_tokens=n_tokens, action_dim=ACTION_DIM, n_bins=N_BINS,
                                hidden_dim=parameters.get("head_dim", 256), n_layers=parameters.get("head_layers", 2),
                                n_heads=parameters.get("head_heads", 8), dropout=dropout, use_lang=use_lang,
                                lang_dim=lang_dim)
-    else:
-        raise ValueError(f"head must be 'mlp' or 'queries', got {head_type!r}.")
-    return RoboticActionModel(vit, {HYDRA: head}, n_frames=n_frames, frame_diff=frame_diff)
+
+    return RoboticActionModel(vit, {name: make_head() for name in head_names}, n_frames=n_frames,
+                              frame_diff=frame_diff)
+
+
+def get_frame_gap(parameters: dict) -> int:
+    """
+    Frame gap of the inverse-dynamics probe: samples hold frames t and t+frame_gap and predict the sum of the
+    actions at t, ..., t+frame_gap-1.
+
+        Args:
+            parameters: dict
+                the settings' model_parameters.
+
+        Returns:
+            frame_gap: int
+                frame_gap (>= 1) with inverse_dynamics, 0 without (single frames).
+    """
+    if not parameters.get("inverse_dynamics", False):
+        return 0
+    frame_gap = int(parameters.get("frame_gap", 1))
+    if frame_gap < 1:
+        raise ValueError(f"frame_gap must be at least 1, got {frame_gap}.")
+    return frame_gap
+
+
+def set_trainable_heads(model, dataset_names):
+    """
+    Trains only the heads of datasets that have training data; the others (e.g. the simulated head while
+    pretraining on OXE data) are frozen: no gradient, no weight decay, ignored by DDP.
+
+        Args:
+            model: RoboticActionModel
+                the model (not wrapped in DDP).
+            dataset_names: list[str]
+                datasets in the training data.
+
+        Returns:
+            trained: list[str]
+                heads that train.
+    """
+    trained = [name for name in model.action_heads if name in set(dataset_names)]
+    for name, head in model.action_heads.items():
+        head.requires_grad_(name in trained)
+    return trained
 
 
 def autocast_context(device):
@@ -127,7 +191,8 @@ def base_dataset(loader):
 
 def action_ranges(loader, device):
     """
-    Each dataset's 1st and 99th action percentiles (the range the bins span), to decode bins and normalize L1.
+    Each dataset's 1st and 99th action percentiles (the range the bins span), to decode bins and normalize L1, as
+    tables indexed by the samples' dataset_id.
 
         Args:
             loader: torch.utils.data.DataLoader
@@ -136,12 +201,15 @@ def action_ranges(loader, device):
                 device of the returned tensors.
 
         Returns:
-            ranges: dict
-                {dataset_name: (p1, p99)}, float32 tensors of shape (6,).
+            p1: torch.Tensor
+                (n_datasets, ACTION_DIM) float32, row i for dataset_names[i].
+            p99: torch.Tensor
+                (n_datasets, ACTION_DIM) float32.
     """
+    base = base_dataset(loader)
+    pct = [base.action_percentiles[name]["actions"] for name in base.dataset_names]
     to = partial(torch.as_tensor, dtype=torch.float32, device=device)
-    return {name: (to(p["actions"]["p1"]), to(p["actions"]["p99"]))
-            for name, p in base_dataset(loader).action_percentiles.items()}
+    return to(np.stack([p["p1"] for p in pct])), to(np.stack([p["p99"] for p in pct]))
 
 
 def normalized_l1(pred_bins, continuous, p1, p99, n_bins=N_BINS):
@@ -173,13 +241,36 @@ def normalized_l1(pred_bins, continuous, p1, p99, n_bins=N_BINS):
 
 def run_one_epoch(model, loader, device, loss_fn, optimizer=None, scheduler=None):
     """
-    One pass over the loader, training when an optimizer is given. Returns (mean loss, mean accuracy, mean L1);
-    L1 is normalized_l1 averaged over action dimensions and samples, all three weighted by sample count.
+    One pass over the loader, training when an optimizer is given. Each batch, which may mix datasets, goes through
+    the model once: every sample is decoded by its dataset's head (one forward per batch on every DDP rank).
+
+        Args:
+            model: RoboticActionModel | DistributedDataParallel
+                the model.
+            loader: torch.utils.data.DataLoader
+                batches with "image", "actions", "actions_continuous", "language_embedding", "dataset_id",
+                "dataset_name".
+            device: torch.device
+                device of the model.
+            loss_fn: callable
+                loss_fn(logits, targets) -> scalar loss (mean over the batch).
+            optimizer: torch.optim.Optimizer | None
+                trains when given; evaluates otherwise.
+            scheduler: torch.optim.lr_scheduler.LRScheduler | None
+                stepped after every batch.
+
+        Returns:
+            loss: float
+                mean loss over the samples.
+            accuracy: float
+                mean exact-bin accuracy over samples and action dimensions.
+            l1: float
+                normalized_l1 averaged over action dimensions and samples.
     """
     is_train = optimizer is not None
     model.train(is_train)
     use_lang = getattr(model, "module", model).vit.use_lang  # unwrap DDP
-    ranges = action_ranges(loader, device)  # per dataset (p1, p99): decodes the predicted bins
+    p1, p99 = action_ranges(loader, device)  # per dataset_id: decodes the predicted bins
     total_loss, total_acc, total_l1, total_samples = 0.0, 0.0, 0.0, 0
 
     with torch.set_grad_enabled(is_train):
@@ -188,36 +279,30 @@ def run_one_epoch(model, loader, device, loss_fn, optimizer=None, scheduler=None
             language = batch["language_embedding"].to(device) if use_lang else None
             targets = batch["actions"].to(device).long()
             continuous = batch["actions_continuous"].to(device)  # reported L1 only
-            dataset_names = batch["dataset_name"]
+            ids = batch["dataset_id"].to(device)
 
-            batch_loss, batch_n = 0.0, 0
-            for dataset_name in set(dataset_names):  # one action head per dataset
-                idx = torch.tensor([n == dataset_name for n in dataset_names], device=device).nonzero(as_tuple=True)[0]
-                with autocast_context(device):
-                    logits = model(images[idx], language[idx] if language is not None else None,
-                                   dataset_name=dataset_name)
-                    loss = loss_fn(logits, targets[idx])
-                b = len(idx)
-                batch_loss += loss * b
-                batch_n += b
-                total_loss += loss.item() * b
-                total_acc += action_accuracy(logits, targets[idx]) * b
-                total_l1 += normalized_l1(logits.detach().argmax(dim=-1), continuous[idx],
-                                          *ranges[dataset_name]).mean(dim=1).sum().item()
-                total_samples += b
+            with autocast_context(device):
+                logits = model(images, language, dataset_name=list(batch["dataset_name"]))  # one head per dataset
+                loss = loss_fn(logits, targets)
 
             if is_train:
                 optimizer.zero_grad()
-                (batch_loss / batch_n).backward()
+                loss.backward()
                 optimizer.step()
                 if scheduler is not None:
                     scheduler.step()  # the learning rate changes every batch
+
+            b = len(targets)
+            total_loss += loss.item() * b
+            total_acc += action_accuracy(logits, targets) * b
+            total_l1 += normalized_l1(logits.detach().argmax(dim=-1), continuous, p1[ids], p99[ids]).mean(dim=1).sum().item()
+            total_samples += b
 
     return total_loss / total_samples, total_acc / total_samples, total_l1 / total_samples
 
 
 @torch.no_grad()
-def diagnose_action_bins(model, loader, device, n_actions=6, n_bins=N_BINS):
+def diagnose_action_bins(model, loader, device, n_actions=ACTION_DIM, n_bins=N_BINS):
     # TODO: MOVE THIS FUNCTION TO PREPROCESSING.UTILS -> It's for diagnosing not training.
     """
     Checks whether the model predicts only a subset of the action bins present in the targets, and compares
@@ -228,7 +313,7 @@ def diagnose_action_bins(model, loader, device, n_actions=6, n_bins=N_BINS):
     is_ddp = dist.is_available() and dist.is_initialized()
     base_model = getattr(model, "module", model)  # avoids DDP forward synchronization during evaluation
     base_model.eval()
-    ranges = action_ranges(loader, "cpu")
+    p1, p99 = action_ranges(loader, "cpu")
 
     # Integer counts, accumulated locally on each process.
     target_counts = torch.zeros(n_actions, n_bins, dtype=torch.long)
@@ -237,20 +322,16 @@ def diagnose_action_bins(model, loader, device, n_actions=6, n_bins=N_BINS):
     l1_sum = torch.zeros(n_actions, dtype=torch.float64)  # normalized L1, summed over samples
 
     for batch in loader:
-        language = batch["language_embedding"] if base_model.vit.use_lang else None
-        for dataset_name in set(batch["dataset_name"]):
-            idx = torch.tensor([n == dataset_name for n in batch["dataset_name"]]).nonzero(as_tuple=True)[0]
-            with autocast_context(device):
-                logits = base_model(batch["image"][idx].to(device),
-                                    language[idx].to(device) if language is not None else None,
-                                    dataset_name=dataset_name)
-            p, t = logits.argmax(dim=-1).cpu(), batch["actions"][idx].long()
-            error = (p - t).abs()
-            correct += torch.stack([(error == 0).sum(0), (error <= 1).sum(0)])
-            l1_sum += normalized_l1(p, batch["actions_continuous"][idx], *ranges[dataset_name]).sum(0).double()
-            for d in range(n_actions):
-                target_counts[d] += torch.bincount(t[:, d], minlength=n_bins)
-                pred_counts[d] += torch.bincount(p[:, d], minlength=n_bins)
+        language = batch["language_embedding"].to(device) if base_model.vit.use_lang else None
+        with autocast_context(device):
+            logits = base_model(batch["image"].to(device), language, dataset_name=list(batch["dataset_name"]))
+        p, t, ids = logits.argmax(dim=-1).cpu(), batch["actions"].long(), batch["dataset_id"]
+        error = (p - t).abs()
+        correct += torch.stack([(error == 0).sum(0), (error <= 1).sum(0)])
+        l1_sum += normalized_l1(p, batch["actions_continuous"], p1[ids], p99[ids]).sum(0).double()
+        for d in range(n_actions):
+            target_counts[d] += torch.bincount(t[:, d], minlength=n_bins)
+            pred_counts[d] += torch.bincount(p[:, d], minlength=n_bins)
 
     if is_ddp:  # sum the raw counts of all processes (NCCL requires CUDA tensors; Gloo can use CPU tensors)
         size = n_actions * n_bins  # float64 holds the counts exactly
@@ -388,16 +469,55 @@ def cleanup_distributed_training():
         dist.destroy_process_group()
 
 
-def train(model, train_loader, val_loader, device, settings, num_epochs, world_size, use_ddp, class_weights=None):
+def train(model, train_loader, val_loader, device, settings, num_epochs, world_size, use_ddp, class_weights=None,
+          checkpoint_extra=None):
     """
-    Train with AdamW, log per-epoch metrics, optionally save the best checkpoint (and resume from it).
-    Config keys: learning_rate, weight_decay, label_smoothing, save_checkpoint, model_filename, and
-    lr_schedule: "cosine" warms up over the first warmup_frac of all steps, then decays; otherwise constant.
+    Trains with AdamW, logs per-epoch metrics, saves the best checkpoint (and resumes from it when it exists).
+    Only parameters with requires_grad train: the heads and, when trainable, the encoder (DINOv2 blocks or LoRA
+    adapters) with its own learning rate.
+
+        Args:
+            model: RoboticActionModel
+                the model (not wrapped in DDP), on the CPU or on device.
+            train_loader: torch.utils.data.DataLoader
+                training batches.
+            val_loader: torch.utils.data.DataLoader
+                validation batches.
+            device: torch.device
+                device to train on.
+            settings: dict
+                learning_rate (heads), encoder_learning_rate (trainable encoder parameters), weight_decay,
+                label_smoothing, lr_schedule ("cosine": warm-up over the first warmup_frac of all steps, then
+                cosine decay; otherwise constant), save_checkpoint, model_filename (checkpoint
+                data/best_model_{model_filename}.pt and metrics data/metrics_epoch_{model_filename}.pt) and
+                checkpoint_metric (one of CHECKPOINT_METRICS, default "train_acc": the epoch with the highest
+                accuracy, or lowest loss / L1, is saved).
+            num_epochs: int
+                last epoch; epochs 0, ..., num_epochs run.
+            world_size: int
+                number of DDP processes.
+            use_ddp: bool
+                wrap the model in DistributedDataParallel.
+            class_weights: torch.Tensor | None
+                (ACTION_DIM, N_BINS) cross-entropy class weights.
+            checkpoint_extra: dict | None
+                stored in the checkpoint as well, e.g. model_parameters and head_names to rebuild the model.
+
+        Returns:
+            model: RoboticActionModel | DistributedDataParallel
+                the trained model (wrapped with use_ddp).
+            metrics: dict
+                per-epoch arrays of CHECKPOINT_METRICS.
     """
-    parent = Path(__file__).resolve().parent.parent / "data"
+    parent = ROOT / "data"
     ckpt_path = parent / f"best_model_{settings['model_filename']}.pt"
     metrics_path = parent / f"metrics_epoch_{settings['model_filename']}.pt"
     rank = dist.get_rank() if use_ddp else 0
+    ckpt_metric = settings.get("checkpoint_metric", "train_acc")
+    if ckpt_metric not in CHECKPOINT_METRICS:
+        raise ValueError(f"checkpoint_metric must be one of {CHECKPOINT_METRICS}, got {ckpt_metric!r}.")
+    higher_is_better = ckpt_metric.endswith("_acc")
+    improved = (lambda new, best: new > best) if higher_is_better else (lambda new, best: new < best)
 
     model = model.to(device)
     if class_weights is not None: class_weights = class_weights.to(device)
@@ -406,36 +526,47 @@ def train(model, train_loader, val_loader, device, settings, num_epochs, world_s
     base_model = model.module if use_ddp else model
     loss_fn = partial(action_ce_loss, class_weights=class_weights, label_smoothing=settings.get("label_smoothing", 0.0))
     lr = settings["learning_rate"]
-    # Fine-tuned DINOv2 blocks get their own, usually smaller, learning rate: encoder_learning_rate.
+    # Trainable encoder parameters (fine-tuned DINOv2 blocks or LoRA adapters) get their own, usually smaller,
+    # learning rate: encoder_learning_rate. Frozen parameters are left out.
     encoder = [p for p in base_model.vit.parameters() if p.requires_grad] if isinstance(base_model.vit, DinoV2Encoder) else []
-    groups = [{"params": [p for p in base_model.parameters() if all(p is not q for q in encoder)], "lr": lr}]
+    encoder_ids = {id(p) for p in encoder}
+    groups = [{"params": [p for p in base_model.parameters() if p.requires_grad and id(p) not in encoder_ids], "lr": lr}]
     if encoder:
         groups.append({"params": encoder, "lr": settings.get("encoder_learning_rate", lr)})
     optimizer = AdamW(groups, betas=(0.9, 0.999), weight_decay=settings.get("weight_decay", 0.01))
+    if rank == 0:
+        n_train = sum(p.numel() for g in groups for p in g["params"])
+        n_total = sum(p.numel() for p in base_model.parameters())
+        print(f"Trainable parameters: {n_train:,} / {n_total:,} ({100 * n_train / n_total:.2f}%), checkpoint "
+              f"metric: {ckpt_metric} ({'highest' if higher_is_better else 'lowest'})", flush=True)
     scheduler = None
     if settings.get("lr_schedule") == "cosine":  # epochs run from 0 to num_epochs inclusive
-        scheduler = OneCycleLR(optimizer, max_lr=[g["lr"] for g in groups], total_steps=(num_epochs + 1) * len(train_loader),
-                               pct_start=settings.get("warmup_frac", 0.05), cycle_momentum=False)
+        total_steps = (num_epochs + 1) * len(train_loader)
+        # OneCycleLR divides by (warm-up steps - 1): short runs (e.g. small simulated datasets) need >= 2 warm-up steps
+        pct_start = min(max(settings.get("warmup_frac", 0.05), 2 / total_steps), 0.5)
+        scheduler = OneCycleLR(optimizer, max_lr=[g["lr"] for g in groups], total_steps=total_steps,
+                               pct_start=pct_start, cycle_momentum=False)
 
-    best_val_loss, start_epoch = float("inf"), 0
-    metric_names = ["train_loss", "train_acc", "train_l1", "val_loss", "val_acc", "val_l1"]
-    metrics = {k: np.array([]) for k in metric_names}
+    best_metric, start_epoch = (-float("inf") if higher_is_better else float("inf")), 0
+    metrics = {k: np.array([]) for k in CHECKPOINT_METRICS}
 
     # Resume
     if ckpt_path.is_file():
-        ckpt = torch.load(ckpt_path, map_location=device)
+        ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
         base_model.load_state_dict({k.removeprefix("module."): v for k, v in ckpt["model_state_dict"].items()})
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         if scheduler is not None and ckpt.get("scheduler_state_dict"):
             scheduler.load_state_dict(ckpt["scheduler_state_dict"])
         start_epoch = ckpt["epoch"] + 1
-        best_val_loss = ckpt.get("val_loss", float("inf"))
+        # checkpoints written before checkpoint_metric hold only the best val_loss
+        if ckpt.get("checkpoint_metric", "val_loss") == ckpt_metric:
+            best_metric = ckpt.get("best_metric", ckpt.get("val_loss", best_metric))
 
         # Only rank 0 reads the HDF5 metrics file.
         if rank == 0 and metrics_path.is_file():
             with h5py.File(metrics_path, "r") as f:  # files written before the L1 metric: NaN for those epochs
                 metrics = {k: f[k][()][:start_epoch] if k in f else np.full(start_epoch, np.nan)
-                           for k in metric_names}
+                           for k in CHECKPOINT_METRICS}
 
         # Share the loaded metrics with all other processes.
         if use_ddp:
@@ -444,7 +575,7 @@ def train(model, train_loader, val_loader, device, settings, num_epochs, world_s
             metrics = metrics_obj[0]
 
         if rank == 0:
-            print(f"Resuming from epoch {start_epoch}", flush=True)
+            print(f"Resuming from epoch {start_epoch} ({ckpt_path})", flush=True)
 
     # Training
     for epoch in range(start_epoch, num_epochs + 1):
@@ -466,18 +597,21 @@ def train(model, train_loader, val_loader, device, settings, num_epochs, world_s
             print(f"epoch {epoch:3d} | train {tl:.4f}/{ta:.4f}/{tl1:.4f} | val {vl:.4f}/{va:.4f}/{vl1:.4f} | "
                   f"lr {epoch_lr:.2e} | {(time.perf_counter() - t_epoch) / 60:.2f} min", flush=True)
 
-        for k, v in zip(metric_names, values):  # by name: a resumed metrics file lists its keys alphabetically
+        for k, v in zip(CHECKPOINT_METRICS, values):  # by name: a resumed metrics file lists its keys alphabetically
             metrics[k] = np.append(metrics[k], v)
 
-        if settings.get("save_checkpoint", False) and rank == 0 and vl < best_val_loss:
-            best_val_loss = vl
+        current = dict(zip(CHECKPOINT_METRICS, values))[ckpt_metric]
+        if settings.get("save_checkpoint", False) and rank == 0 and improved(current, best_metric):
+            best_metric = current
             tmp_path = ckpt_path.with_suffix(".tmp")
-            torch.save({"epoch": epoch, "model_state_dict": base_model.state_dict(),
+            torch.save({**(checkpoint_extra or {}),
+                        "epoch": epoch, "model_state_dict": base_model.state_dict(),
                         "optimizer_state_dict": optimizer.state_dict(),
                         "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
-                        "val_loss": best_val_loss}, tmp_path)
+                        "checkpoint_metric": ckpt_metric, "best_metric": best_metric,
+                        "epoch_metrics": dict(zip(CHECKPOINT_METRICS, values)), "val_loss": vl}, tmp_path)
             os.replace(tmp_path, ckpt_path)
-            print(f" -> saved best checkpoint ({vl:.4f})", flush=True)
+            print(f" -> saved best checkpoint ({ckpt_metric} {current:.4f}) to {ckpt_path}", flush=True)
 
     # Save metrics only on global rank 0
     if rank == 0:
@@ -489,6 +623,22 @@ def train(model, train_loader, val_loader, device, settings, num_epochs, world_s
         dist.barrier()
 
     return model, metrics
+
+
+def percentiles_as_lists(action_percentiles):
+    """
+    Action percentiles with plain lists instead of NumPy arrays, for checkpoints (rollout decodes bins with them).
+
+        Args:
+            action_percentiles: dict
+                {dataset_name: {action_key: {"p1": np.ndarray, "p99": np.ndarray}}}.
+
+        Returns:
+            percentiles: dict
+                same structure with lists of floats.
+    """
+    return {name: {key: {q: np.asarray(v, dtype=np.float64).tolist() for q, v in qs.items()}
+                   for key, qs in pct.items()} for name, pct in action_percentiles.items()}
 
 
 if __name__ == "__main__":
@@ -504,7 +654,7 @@ if __name__ == "__main__":
     # ─────────────────────────────────────────────────────────────────────────────
     local_rank, world_size = setup_distributed_training() if args.use_ddp else (0, 1)
     rank = dist.get_rank() if args.use_ddp else 0
-    settings = get_settings(settings=str(Path(__file__).resolve().parent.parent / f"{args.settings}"))
+    settings = get_settings(settings=str(ROOT / f"{args.settings}"))
     batch_size = settings.get("batch_size", 64)  # per process: the global batch is batch_size * world_size
     print(f"Batch size={batch_size} (global {batch_size * world_size}), Rank={rank}, Local_rank={local_rank}, "
           f"World_size={world_size}, CPUs={os.getenv('SLURM_CPUS_PER_TASK')}, "
@@ -519,9 +669,9 @@ if __name__ == "__main__":
     parameters = settings["model_parameters"]
     parameters["use_lang"] = parameters.get("use_lang", False)
     # Inverse-dynamics probe: frames t and t+frame_gap -> sum of the actions at t, ..., t+frame_gap-1 (0: no probe).
-    frame_gap = int(parameters.get("frame_gap", 1)) if parameters.get("inverse_dynamics", False) else 0
-    if parameters.get("inverse_dynamics", False) and frame_gap < 1:
-        raise ValueError(f"frame_gap must be at least 1, got {frame_gap}.")
+    frame_gap = get_frame_gap(parameters)
+    # One action head per OXE dataset, plus one for the simulated data (trained later by fine_tune.py).
+    head_names = list(dict.fromkeys([*settings["data_name_lst"], SIM_DATASET_NAME]))
     if rank == 0:
         combined = ("feature difference" if parameters.get("frame_input", "concat") == "diff"
                     else "concatenated features")
@@ -529,7 +679,7 @@ if __name__ == "__main__":
         print(f"{'Vision-Language' if parameters['use_lang'] else 'Vision-only'} Model"
               + (f", inverse-dynamics probe: frames t and t+{frame_gap} ({combined}) -> {target}"
                  if frame_gap else ""), flush=True)
-    model = get_model(parameters)  # before the data, so that preprocessing can use a frozen encoder
+    model = get_model(parameters, head_names)  # before the data, so that preprocessing can use a frozen encoder
     device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
 
     # A frozen encoder gives the same features in every epoch: preprocessing replaces each episode's frames by
@@ -569,6 +719,10 @@ if __name__ == "__main__":
               f"inputs {tuple(train_loader.dataset.dataset.images.shape)} "
               f"{train_loader.dataset.dataset.images.dtype}", flush=True)
         previous_action_baseline(val_loader, train_loader=train_loader)  # before overfit_samples replaces them
+    # Heads without training data (the simulated head here) stay frozen.
+    trained_heads = set_trainable_heads(model, base_dataset(train_loader).dataset_names)
+    if rank == 0:
+        print(f"Action heads: {head_names}; training: {trained_heads}", flush=True)
     if parameters["use_lang"] and lang_dim != parameters.get("lang_dim", 384):
         raise ValueError(f"Language embeddings have {lang_dim} values, the model expects {parameters.get('lang_dim', 384)}.")
 
@@ -580,10 +734,10 @@ if __name__ == "__main__":
     # Class weights from the training targets (all DDP processes must execute this function).
     class_weights = None
     if settings.get("class_weights", False):
-        class_weights, train_bin_counts = compute_action_class_weights(train_loader, n_bins=N_BINS, n_actions=6)
+        class_weights, train_bin_counts = compute_action_class_weights(train_loader, n_bins=N_BINS, n_actions=ACTION_DIM)
         if rank == 0:
             print("\n===== ACTION CLASS WEIGHTS =====")
-            for d in range(6):
+            for d in range(ACTION_DIM):
                 observed = train_bin_counts[d] > 0
                 print(f"Action {d}: observed bins={observed.sum().item()}/{N_BINS}, "
                       f"min weight={class_weights[d][observed].min():.3f}, max weight={class_weights[d].max():.3f}")
@@ -591,8 +745,12 @@ if __name__ == "__main__":
     # ─────────────────────────────────────────────────────────────────────────────
     # Train model
     # ─────────────────────────────────────────────────────────────────────────────
+    # Stored with the checkpoint, so that fine_tune.py (and a rollout) can rebuild the model and decode its bins.
+    checkpoint_extra = {"model_parameters": parameters, "head_names": head_names, "trained_heads": trained_heads,
+                        "n_bins": N_BINS, "frame_gap": frame_gap, "settings_file": args.settings,
+                        "action_percentiles": percentiles_as_lists(base_dataset(train_loader).action_percentiles)}
     model, metrics = train(model, train_loader, val_loader, device, settings, args.n_epochs,
-                           world_size, args.use_ddp, class_weights=class_weights)
+                           world_size, args.use_ddp, class_weights=class_weights, checkpoint_extra=checkpoint_extra)
 
     # Diagnose action-bin distributions across all validation shards.
     if rank == 0: print("Running action-bin diagnostics...", flush=True)
@@ -602,6 +760,6 @@ if __name__ == "__main__":
         cleanup_distributed_training()
         if local_rank == 0:
             import shutil
-            preprocessed_dir = Path(__file__).resolve().parent.parent / 'preprocessed_data'
+            preprocessed_dir = ROOT / 'preprocessed_data'
             if preprocessed_dir.exists():
                 shutil.rmtree(preprocessed_dir)

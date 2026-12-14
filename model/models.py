@@ -523,8 +523,9 @@ class ActionQueryHead(nn.Module):
 
 class RoboticActionModel(nn.Module):
     """
-    ViT image encoder + action head.
-    One ActionHead per dataset. Action space differ per dataset.
+    Shared image encoder + one action head per dataset (each OXE dataset and the simulated data): the action
+    spaces differ between datasets (units, frames, bins from each dataset's own percentiles), so every dataset is
+    decoded by its own head, while all of them train the shared encoder.
 
     Supports:
     - Pure vision model: ViT encodes images only
@@ -532,6 +533,26 @@ class RoboticActionModel(nn.Module):
     - Inverse-dynamics probe (n_frames=2): frames t and t+gap are encoded separately; the head gets their
       features concatenated (built for n_frames * embed_dim) or, with frame_diff=True, their difference
       f(t+gap) - f(t) (built for embed_dim), so it sees what the actions between the two frames did.
+    - Mixed batches: forward with one dataset name per sample encodes the whole batch once and sends each sample to
+      its dataset's head (one forward per batch, as DDP needs).
+
+        Args:
+            vit: VisionTransformer | DinoV2Encoder
+                shared image encoder.
+            action_heads: dict[str, ActionHead | ActionQueryHead]
+                {dataset_name: head}.
+            n_frames: int
+                frames per sample (2 for the inverse-dynamics probe).
+            frame_diff: bool
+                feed the head f(second frame) - f(first frame) instead of the concatenation (n_frames=2 only).
+
+        Attributes:
+            vit: VisionTransformer | DinoV2Encoder
+                as the argument.
+            action_heads: nn.ModuleDict
+                the heads, by dataset name.
+            n_frames, frame_diff: int, bool
+                as the arguments.
     """
 
     def __init__(self, vit: VisionTransformer | DinoV2Encoder, action_heads: dict[str, ActionHead | ActionQueryHead],
@@ -553,14 +574,70 @@ class RoboticActionModel(nn.Module):
 
         self.action_heads = nn.ModuleDict(action_heads)
 
-    def forward(self, images: torch.Tensor, lang: torch.Tensor, dataset_name: str) -> torch.Tensor:
-        # images: (B, 3, H, W), or what a frozen DINOv2 encoder cached in preprocessing (it handles both);
-        # with n_frames > 1 a frame dimension follows the batch: (B, n_frames, ...)
+    def encode(self, images: torch.Tensor, lang: torch.Tensor | None = None) -> torch.Tensor:
+        """
+        Runs the shared encoder (on both frames of a pair for the inverse-dynamics probe).
+
+            Args:
+                images: torch.Tensor
+                    (B, 3, H, W) images, or what a frozen DINOv2 encoder cached in preprocessing; with n_frames > 1
+                    a frame dimension follows the batch: (B, n_frames, ...).
+                lang: torch.Tensor | None
+                    (B, lang_dim) language embeddings (vision-language mode only).
+
+            Returns:
+                y: torch.Tensor
+                    (B, D) or (B, n_tokens, D) head input.
+        """
         if self.n_frames > 1:  # encode each frame, then subtract the features or concatenate them (last dimension)
             if images.dtype == torch.uint8 and isinstance(self.vit, DinoV2Encoder):
                 images = self.vit.prepare_images(images)  # raw frames: one crop per sample, shared by its frames
             features = [self.vit(images[:, i], lang) for i in range(self.n_frames)]
-            y = features[1] - features[0] if self.frame_diff else torch.cat(features, dim=-1)
+            return features[1] - features[0] if self.frame_diff else torch.cat(features, dim=-1)
+        return self.vit(images, lang)
+
+    def forward(self, images: torch.Tensor, lang: torch.Tensor | None, dataset_name) -> torch.Tensor:
+        """
+        Action-bin logits from the dataset's head(s).
+
+            Args:
+                images: torch.Tensor
+                    encoder input (see encode).
+                lang: torch.Tensor | None
+                    (B, lang_dim) language embeddings, or None.
+                dataset_name: str | list[str]
+                    one dataset for the whole batch, or one per sample (mixed batch: the batch is encoded once and
+                    every sample goes to its dataset's head).
+
+            Returns:
+                logits: torch.Tensor
+                    (B, action_dim, n_bins).
+        """
+        y = self.encode(images, lang)
+        names = [dataset_name] if isinstance(dataset_name, str) else list(dataset_name)
+        unknown = set(names) - set(self.action_heads.keys())
+        if unknown:
+            raise KeyError(f"No action head for {sorted(unknown)}; heads: {list(self.action_heads.keys())}.")
+        if len(set(names)) == 1:
+            out = self.action_heads[names[0]](y, lang)
         else:
-            y = self.vit(images, lang)                      # shared image encoder
-        return self.action_heads[dataset_name](y, lang)     # (B, action_dim, n_bins)
+            if len(names) != len(y):
+                raise ValueError(f"Got {len(names)} dataset names for a batch of {len(y)}.")
+            out = None
+            for name in dict.fromkeys(names):  # datasets in order of appearance
+                idx = torch.tensor([i for i, n in enumerate(names) if n == name], device=y.device)
+                logits = self.action_heads[name](y[idx], None if lang is None else lang[idx])
+                if out is None:
+                    out = logits.new_zeros((len(names), *logits.shape[1:]))
+                elif logits.shape[1:] != out.shape[1:]:
+                    raise ValueError(f"Head '{name}' outputs {tuple(logits.shape[1:])}, other heads "
+                                     f"{tuple(out.shape[1:])}: a mixed batch needs heads of one shape.")
+                out = out.index_copy(0, idx, logits)
+        if torch.is_grad_enabled():
+            # Trainable heads without samples in this batch get an exact zero gradient: DDP (without
+            # find_unused_parameters) expects a gradient for every trainable parameter in every step.
+            unused = [p for name, head in self.action_heads.items() if name not in names
+                      for p in head.parameters() if p.requires_grad]
+            if unused:
+                out = out + 0.0 * torch.stack([p.sum() for p in unused]).sum()
+        return out

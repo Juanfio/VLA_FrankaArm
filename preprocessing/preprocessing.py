@@ -2,7 +2,7 @@ import torch
 
 from torch.utils.data import Dataset, DataLoader, Subset
 
-from preprocessing.utils import get_settings
+from preprocessing.utils import get_settings, sim_file_name, SIM_DATASET_NAME
 
 import json
 import re
@@ -313,6 +313,35 @@ def compute_action_class_weights(train_loader, n_bins=32, n_actions=6, max_weigh
 # Filtering & Renaming
 # ─────────────────────────────────────────────────────────────────────────────
 
+def filter_percentiles(action_percentiles, keys_to_keep, renaming_keys=None):
+    """
+    Applies filter_keys' selection and renaming to the action percentiles, so that they stay keyed like the samples'
+    actions (e.g. taco_play's "rel_actions_world" renamed to "actions" takes its own percentiles along, instead of
+    leaving those of taco_play's absolute "actions" under that name).
+
+        Args:
+            action_percentiles: dict
+                {dataset_name: {action_key: {"p1": np.ndarray, "p99": np.ndarray}}} from apply_discretization.
+            keys_to_keep: dict
+                {dataset_name: [keys]}, as for filter_keys.
+            renaming_keys: dict | None
+                {dataset_name: [[old, new], ...]}, as for filter_keys.
+
+        Returns:
+            percentiles: dict
+                same structure, restricted to the kept action keys, under their new names.
+    """
+    renaming_keys = renaming_keys or {}
+    out = {}
+    for name, pct in action_percentiles.items():
+        kept = {k: v for k, v in pct.items() if k in keys_to_keep.get(name, pct)}
+        for old, new in renaming_keys.get(name, []):
+            if old in kept:
+                kept[new] = kept.pop(old)
+        out[name] = kept
+    return out
+
+
 def filter_keys(data, keys_to_keep, renaming_keys=None):
     """
     Filter samples to specified keys and optionally rename them. The continuous copy of a kept action key
@@ -579,7 +608,7 @@ class DistributedWeightedSampler:
 def get_dataloaders_oxe(cfg, n_bins=N_BINS, keys_to_keep=None, renaming_keys=None,
                         batch_size=32, data_name_lst=None, use_ddp=False,
                         local_rank=0, world_size=1, preprocessed_path=None, image_encoder=None, frame_gap=0,
-                        raw_images=False):
+                        raw_images=False, file_names=None):
     """
     Build OXE train/val dataloaders, single-process or DDP. Only global rank 0 preprocesses. A single process
     keeps the result in memory; with several processes, or when preprocessed_path is given, it is written to
@@ -589,13 +618,15 @@ def get_dataloaders_oxe(cfg, n_bins=N_BINS, keys_to_keep=None, renaming_keys=Non
     frames t and t+frame_gap of an episode, and its target is the sum of the actions at t, ..., t+frame_gap-1
     (summed before discretization, so the bins span the summed actions); each episode's last frame_gap frames
     are left out as first frames. With raw_images=True (an encoder fine-tuned end-to-end) the dataset holds
-    uint8 frames (3, 224, 224), tagged RAW_IMAGES_TAG; the model crops and normalizes them.
+    uint8 frames (3, 224, 224), tagged RAW_IMAGES_TAG; the model crops and normalizes them. file_names (HDF5 names
+    without ".h5" in path_data) replaces the settings' oxe_dataset_name, e.g. for the simulated data.
     """
     if frame_gap < 0:
         raise ValueError(f"frame_gap must be >= 0, got {frame_gap}.")
     import torch.distributed as dist
     settings = get_settings(settings=str(Path(__file__).resolve().parent.parent / f"{cfg}"))
     oxe_name, path_data = settings["oxe_dataset_name"], settings["path_data"]
+    if file_names is not None: oxe_name = file_names
     source_files = [oxe_name] if isinstance(oxe_name, str) else list(oxe_name)  # HDF5 files merged into one dataset
     if data_name_lst is None: data_name_lst = settings.get("data_name_lst")
     keys_to_keep = keys_to_keep or settings["keys_to_keep"]
@@ -616,6 +647,7 @@ def get_dataloaders_oxe(cfg, n_bins=N_BINS, keys_to_keep=None, renaming_keys=Non
         print(f"Total samples: {len(data)}", flush=True)
         data, action_pct = apply_discretization(data, metadata, n_bins)
         data = filter_keys(data, keys_to_keep, renaming_keys)
+        action_pct = filter_percentiles(action_pct, keys_to_keep, renaming_keys)  # keyed like the samples' actions
         if image_encoder is None and not raw_images:
             data = image_resizing(data)
         data, lang_dim, _ = add_language_embeddings(data)
@@ -742,66 +774,49 @@ def make_fixed_overfit_loaders(train_loader, n_samples=128, batch_size=16, seed=
 # Simulated Dataset
 # ─────────────────────────────────────────────────────────────────────────────
 
-def load_sim_demos(hdf5_path, dataset_name="simulated"):
-    """Load simulated dataset from HDF5."""
-    import h5py
-    data, metadata = [], {dataset_name: {}}
-    total_samples = 0
-    with h5py.File(hdf5_path, "r") as f:
-        for ep_idx, demo_key in enumerate(sorted(f.keys())):
-            g = f[demo_key]
-            rgb, depth, proprio = g["rgb"][:], g["depth"][:], g["proprio"][:]
-            ee_pos, ee_orn, actions = g["ee_pos"][:], g["ee_orn"][:], g["actions"][:]
-            sphere_pos, n_steps = g["sphere_pos"][:], actions.shape[0]
-            total_samples += n_steps
-            for t in range(n_steps):
-                data.append({"actions": actions[t], "image": rgb[t], "depth": depth[t],
-                             "proprio": proprio[t], "ee_pos": ee_pos[t], "ee_orn": ee_orn[t],
-                             "sphere_pos": sphere_pos, "episode_idx": ep_idx, "dataset_name": dataset_name})
-    metadata[dataset_name] = {"image_keys": ["image"], "action_keys": ["actions"], "total_samples": total_samples}
-    return data, metadata
+SIM_KEYS_TO_KEEP = ["actions", "image", "language_instruction", "episode_idx", "dataset_name"]
 
 
-def add_language_instruction_simulation(sim_data):
-    for s in sim_data: s["language_instruction"] = "reach the green sphere"
-    return sim_data
-
-
-def save_sim_image_stats(sim_data):
-    all_img = torch.stack([TF.to_tensor(s["image"]) for s in sim_data])
-    torch.save({"mean": all_img.mean(dim=[0, 2, 3]), "std": all_img.std(dim=[0, 2, 3]).clamp(min=1e-6)},
-               Path(__file__).resolve().parent.parent / "data" / "sim_image_stats.pt")
-
-
-def get_action_percentiles(sim_data):
-    stacked = np.stack([s["actions"] for s in sim_data])
-    p1, p99 = np.percentile(stacked, [1, 99], axis=0)
-    return stacked, {"simulated": {"actions": {"p1": p1, "p99": p99}}}
-
-
-def get_dataloaders_sim(cfg="cfg.json", n_bins=N_BINS, keys_to_keep=None, renaming_keys=None, batch_size=16,
-                        raw_images=False):
+def get_dataloaders_sim(cfg, n_bins=N_BINS, batch_size=32, use_ddp=False, local_rank=0, world_size=1,
+                        preprocessed_path=None, frame_gap=0):
     """
-    Build dataloaders for simulated dataset fine-tuning. raw_images=True keeps uint8 frames (3, 224, 224) for a
-    DINOv2 encoder fine-tuned end-to-end, which crops and normalizes them itself (as for the OXE data).
+    Train/val dataloaders of the simulated reach demos (simulation/oracle.py), built by the same pipeline as the OXE
+    data (get_dataloaders_oxe): the oracle writes them in the OXE HDF5 layout as dataset SIM_DATASET_NAME, so they
+    get the same per-dataset discretization (own 1st-99th percentiles, n_bins bins), action summing over frame_gap
+    steps, episode split, sampler and DDP handling. Frames are kept as raw uint8 (3, 224, 224): the encoder adapted
+    with LoRA runs on every step and crops and normalizes them itself, as in end-to-end pretraining.
+
+        Args:
+            cfg: str
+                settings file (relative to the project root); uses path_data, data_name_sim and keys_to_keep
+                (its SIM_DATASET_NAME entry, SIM_KEYS_TO_KEEP when missing).
+            n_bins: int
+                bins per action dimension.
+            batch_size: int
+                samples per batch and process.
+            use_ddp: bool
+                distributed loaders (rank 0 preprocesses, the others memory-map the result).
+            local_rank: int
+                local rank of this process.
+            world_size: int
+                number of processes.
+            preprocessed_path: str | None
+                where to save (or reuse) the preprocessed dataset.
+            frame_gap: int
+                frame pairs t, t+frame_gap with summed actions (0: single frames), as in pretraining.
+
+        Returns:
+            train_loader: torch.utils.data.DataLoader
+                training loader.
+            val_loader: torch.utils.data.DataLoader
+                validation loader (10% of the episodes).
+            lang_dim: int
+                size of the language embeddings.
     """
     settings = get_settings(settings=str(Path(__file__).resolve().parent.parent / f"{cfg}"))
-    sim_path = Path(__file__).resolve().parent.parent / "data" / settings["data_name_sim"]
-    sim_data, sim_meta = load_sim_demos(sim_path)
-    add_language_instruction_simulation(sim_data)
-    save_sim_image_stats(sim_data)
-    stacked, sim_pct = get_action_percentiles(sim_data)
-    p1, p99 = sim_pct["simulated"]["actions"]["p1"], sim_pct["simulated"]["actions"]["p99"]
-    sim_data = [dict(s) for s in sim_data]
-    for s, d in zip(sim_data, discretize(stacked, p1, p99, n_bins).reshape(len(sim_data), -1)):
-        s["actions"] = d.squeeze()
-    if raw_images:
-        for s in sim_data:
-            s["image"] = resize_frames_uint8(s["image"][None])[0]
-    else:
-        sim_data = image_resizing(sim_data, 224)
-    sim_data = filter_keys(sim_data, keys_to_keep or {}, renaming_keys={"simulated": []})
-    sim_data, lang_dim, _ = add_language_embeddings(sim_data)
-    sim_train, sim_val = split_by_episode(sim_data)
-    return (DataLoader(Subset(sim_data, sim_train), batch_size, True),
-            DataLoader(Subset(sim_data, sim_val), batch_size, False), lang_dim)
+    keys_to_keep = {SIM_DATASET_NAME: settings.get("keys_to_keep", {}).get(SIM_DATASET_NAME, SIM_KEYS_TO_KEEP)}
+    return get_dataloaders_oxe(cfg, n_bins=n_bins, keys_to_keep=keys_to_keep,
+                               renaming_keys={SIM_DATASET_NAME: settings.get("renaming_keys", {}).get(SIM_DATASET_NAME, [])},
+                               batch_size=batch_size, data_name_lst=[SIM_DATASET_NAME], use_ddp=use_ddp,
+                               local_rank=local_rank, world_size=world_size, preprocessed_path=preprocessed_path,
+                               frame_gap=frame_gap, raw_images=True, file_names=[sim_file_name(settings)])

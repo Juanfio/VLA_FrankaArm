@@ -3,10 +3,11 @@
         "stanford_hydra_dataset_converted_externally_to_rlds"
     ],
     "path_data": "./data",
-
-    "oxe_dataset_name": ["stanford_hydra_taco_play_0-149-episodes", "stanford_hydra_taco_play_150-499-episodes"],
-    "data_name_sim": "sim_demos.hdf5",
-
+    "oxe_dataset_name": [
+        "stanford_hydra_taco_play_0-149-episodes",
+        "stanford_hydra_taco_play_150-499-episodes"
+    ],
+    "data_name_sim": "sim_reach_demos",
     "keys_to_keep": {
         "stanford_hydra_dataset_converted_externally_to_rlds": [
             "actions",
@@ -14,11 +15,39 @@
             "language_instruction",
             "episode_idx",
             "dataset_name"
+        ],
+        "taco_play": [
+            "rel_actions_world",
+            "rgb_static",
+            "natural_language_instruction",
+            "episode_idx",
+            "dataset_name"
+        ],
+        "simulated": [
+            "actions",
+            "image",
+            "language_instruction",
+            "episode_idx",
+            "dataset_name"
         ]
     },
-
-    "renaming_keys": {},
-    "model_parameters":{
+    "renaming_keys": {
+        "taco_play": [
+            [
+                "rel_actions_world",
+                "actions"
+            ],
+            [
+                "rgb_static",
+                "image"
+            ],
+            [
+                "natural_language_instruction",
+                "language_instruction"
+            ]
+        ]
+    },
+    "model_parameters": {
         "encoder": "dinov2_vits14",
         "freeze_encoder": false,
         "train_blocks": 0,
@@ -44,16 +73,38 @@
         "dropout": 0.0,
         "use_lang": false
     },
-
     "batch_size": 64,
-    "learning_rate": 1e-4,
-    "encoder_learning_rate": 2e-5,
+    "learning_rate": 0.0001,
+    "encoder_learning_rate": 2e-05,
     "lr_schedule": "cosine",
     "warmup_frac": 0.05,
     "weight_decay": 0.01,
     "label_smoothing": 0.0,
     "class_weights": false,
     "overfit_samples": 0,
-    "save_checkpoint": false,
-    "model_filename": "stanford_hydra-500_episodes-dinov2_vits14-full_ft-tokens-queries256x2-crop0.9-cosine_lr1e-4-enclr2e-5-bs64"
+    "save_checkpoint": true,
+    "checkpoint_metric": "train_acc",
+    "model_filename": "stanford_hydra-500_episodes-dinov2_vits14-full_ft-tokens-queries256x2-crop0.9-cosine_lr1e-4-enclr2e-5-bs64",
+    "fine_tune": {
+        "pretrained_checkpoint": null,
+        "model_filename": null,
+        "batch_size": 32,
+        "learning_rate": 0.0001,
+        "lora_learning_rate": 0.0001,
+        "lora_rank": 8,
+        "lora_alpha": 16,
+        "lora_dropout": 0.05,
+        "lora_targets": [
+            "qkv",
+            "proj",
+            "fc1",
+            "fc2"
+        ],
+        "weight_decay": 0.01,
+        "lr_schedule": "cosine",
+        "warmup_frac": 0.05,
+        "label_smoothing": 0.0,
+        "save_checkpoint": true,
+        "checkpoint_metric": "val_acc"
+    }
 }
