@@ -2,8 +2,8 @@
 #
 #SBATCH --job-name=stanford_hydra-vit-3_layers-3_heads-512_mlp_dim-192_embed_dim
 ##SBATCH --qos=7d # SCC: --qos=7d, CIDBN: comment it.
-#SBATCH -t 48:00:00 # SCC: 7-00, CIDBN: 14-00, 48:00:00
-#SBATCH --nodes=2
+#SBATCH -t 7-00 # SCC: 7-00, CIDBN: 14-00, 48:00:00
+#SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=128
 #SBATCH -A cidbn_wibral_neuro_human
@@ -54,7 +54,7 @@ torchrun \
     --master_port=$MASTER_PORT \
     -m model.train \
     --settings cfg_stanford_hydra.json \
-    --n_epochs 30 \
+    --n_epochs 100 \
     --use_ddp $PREPROCESSED_ARGS 2>&1
 
 EXIT_CODE=$?

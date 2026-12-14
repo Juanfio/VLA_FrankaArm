@@ -2,8 +2,6 @@
 
 Vision-Language-Action (VLA) model pretrained on Open X-Embodiment (OXE) data of the Franka Arm and fine-tuned on a reach task in a PyBullet simulation of the same robot.
 
-> 🚧 Early-stage research project.
-
 # Description
 
 * **Pretraining on real-robot data.** Camera frames from OXE Franka datasets (Stanford Hydra; TACO Play is prepared in the config) are encoded by a DINOv2 ViT-S/14, fine-tuned end-to-end, which passes all patch tokens to the action head. Each dataset has its own action head because the action spaces differ between datasets. In each head, one learnable query per action dimension cross-attends to the image tokens.
